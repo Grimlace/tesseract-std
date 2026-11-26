@@ -1,8 +1,9 @@
-//! The heap: dlmalloc over pages from `vm_allocate`.
+//! The heap: dlmalloc over pages from `vm_allocate`, behind a futex lock
+//! (which allocates nothing itself).
 
 use crate::alloc::{GlobalAlloc, Layout, System};
 use crate::cell::SyncUnsafeCell;
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sys::sync::Mutex;
 use crate::sys::pal::syscall::call;
 use tesseract_abi::{Syscall, vm};
 
@@ -51,20 +52,19 @@ struct Heap(dlmalloc::Dlmalloc<Pages>);
 unsafe impl Sync for Heap {}
 
 static HEAP: SyncUnsafeCell<Heap> = SyncUnsafeCell::new(Heap(dlmalloc::Dlmalloc::new_with_allocator(Pages)));
-static LOCK: AtomicBool = AtomicBool::new(false);
+static LOCK: Mutex = Mutex::new();
 
 struct Locked;
 
 fn lock() -> Locked {
-    while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        crate::hint::spin_loop();
-    }
+    LOCK.lock();
     Locked
 }
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        LOCK.store(false, Ordering::Release);
+        // SAFETY: locked by `lock`.
+        unsafe { LOCK.unlock() };
     }
 }
 

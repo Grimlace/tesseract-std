@@ -1,5 +1,7 @@
 //! Standard output and error go to the kernel log, one entry a line (the
-//! log adds the program's name). Standard input is empty for now.
+//! log adds the program's name). std buffers stdout by line; stderr is
+//! buffered by line here, so `eprintln!`'s pieces make one entry. Standard
+//! input is empty for now.
 
 use crate::io::{self, BorrowedCursor};
 use crate::sys::pal::syscall::call;
@@ -89,12 +91,67 @@ impl Stderr {
     }
 }
 
+/// Stderr's unfinished line.
+struct Pending {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+static PENDING_LOCK: crate::sys::sync::Mutex = crate::sys::sync::Mutex::new();
+static PENDING: crate::cell::SyncUnsafeCell<Pending> = crate::cell::SyncUnsafeCell::new(Pending { buf: [0; 1024], len: 0 });
+
+fn with_pending<R>(f: impl FnOnce(&mut Pending) -> R) -> R {
+    PENDING_LOCK.lock();
+    // SAFETY: only reached with the lock held.
+    let r = f(unsafe { &mut *PENDING.get() });
+    // SAFETY: locked above.
+    unsafe { PENDING_LOCK.unlock() };
+    r
+}
+
+fn flush_pending(p: &mut Pending) {
+    let mut at = 0;
+    while at < p.len {
+        at += write(&p.buf[at..p.len]).unwrap_or(p.len - at);
+    }
+    p.len = 0;
+}
+
+/// Write out stderr's unfinished line (at exit, at a panic's abort). If
+/// the panic came from inside a write, the line stays: nothing waits.
+pub fn flush_stderr() {
+    if PENDING_LOCK.try_lock() {
+        // SAFETY: locked just now.
+        unsafe {
+            flush_pending(&mut *PENDING.get());
+            PENDING_LOCK.unlock();
+        }
+    }
+}
+
 impl io::Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write(buf)
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        with_pending(|p| {
+            // Up to a newline, or what fits.
+            let take = match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => buf.len(),
+            }
+            .min(p.buf.len() - p.len);
+            p.buf[p.len..p.len + take].copy_from_slice(&buf[..take]);
+            p.len += take;
+            if p.buf[p.len - 1] == b'\n' || p.len == p.buf.len() {
+                flush_pending(p);
+            }
+            Ok(take)
+        })
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        with_pending(flush_pending);
         Ok(())
     }
 }

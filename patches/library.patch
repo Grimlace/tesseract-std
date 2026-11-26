@@ -149,24 +149,87 @@
      target_os = "motor" => {
          mod motor;
          pub use motor::*;
---- a/std/src/sys/thread_local/mod.rs
-+++ b/std/src/sys/thread_local/mod.rs
-@@ -30,6 +30,7 @@
-         target_os = "zkvm",
-         target_os = "trusty",
-         target_os = "vexos",
+--- a/std/src/sys/sync/condvar/mod.rs
++++ b/std/src/sys/sync/condvar/mod.rs
+@@ -7,6 +7,7 @@
+         target_os = "openbsd",
+         target_os = "dragonfly",
+         target_os = "motor",
++        target_os = "tesseract",
+         target_os = "fuchsia",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+--- a/std/src/sys/sync/mutex/mod.rs
++++ b/std/src/sys/sync/mutex/mod.rs
+@@ -6,6 +6,7 @@
+         target_os = "freebsd",
+         target_os = "openbsd",
+         target_os = "motor",
++        target_os = "tesseract",
+         target_os = "dragonfly",
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+--- a/std/src/sys/sync/once/mod.rs
++++ b/std/src/sys/sync/once/mod.rs
+@@ -15,6 +15,7 @@
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "freebsd",
+         target_os = "motor",
++        target_os = "tesseract",
+         target_os = "openbsd",
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+--- a/std/src/sys/sync/rwlock/mod.rs
++++ b/std/src/sys/sync/rwlock/mod.rs
+@@ -10,6 +10,7 @@
+         all(target_family = "wasm", target_feature = "atomics"),
+         target_os = "hermit",
+        target_os = "motor",
 +        target_os = "tesseract",
      ) => {
-         mod no_threads;
-         pub use no_threads::{EagerStorage, LazyStorage, thread_local_inner};
-@@ -100,6 +101,7 @@
-             target_os = "zkvm",
-             target_os = "trusty",
-             target_os = "vexos",
+         mod futex;
+         pub use futex::RwLock;
+--- a/std/src/sys/sync/thread_parking/mod.rs
++++ b/std/src/sys/sync/thread_parking/mod.rs
+@@ -9,6 +9,7 @@
+         target_os = "dragonfly",
+         target_os = "fuchsia",
+         target_os = "motor",
++        target_os = "tesseract",
+         target_os = "hermit",
+     ) => {
+         mod futex;
+--- a/std/src/sys/thread/mod.rs
++++ b/std/src/sys/thread/mod.rs
+@@ -10,6 +10,10 @@
+         mod motor;
+         pub use motor::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     all(target_vendor = "fortanix", target_env = "sgx") => {
+         mod sgx;
+         pub use sgx::{Thread, current_os_id, sleep, yield_now, DEFAULT_MIN_STACK_SIZE};
+@@ -134,6 +138,7 @@
+     target_os = "wasi",
+     target_vendor = "apple",
+     target_os = "motor",
++    target_os = "tesseract",
+     target_os = "vexos"
+ )))]
+ pub fn sleep_until(deadline: crate::time::Instant) {
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -118,6 +118,7 @@
+         any(
+             target_os = "hermit",
+             target_os = "xous",
 +            target_os = "tesseract",
          ) => {
-             pub(crate) fn enable() {
-                 // FIXME: Right now there is no concept of "thread exit" on
+             // `std` is the only runtime, so it just calls the destructor functions
+             // itself when the time comes.
 --- a/std/src/sys/time/mod.rs
 +++ b/std/src/sys/time/mod.rs
 @@ -3,6 +3,10 @@

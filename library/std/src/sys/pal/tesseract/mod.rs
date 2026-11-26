@@ -8,7 +8,9 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod futex;
 pub mod syscall;
+pub mod tls;
 
 use crate::io;
 use crate::sync::atomic::{AtomicU32, Ordering};
@@ -30,6 +32,15 @@ pub extern "C" fn _start(startup_handles: u64, namespace: u64) -> ! {
     STARTUP_COUNT.store(count, Ordering::Relaxed);
     STARTUP.store(((1u64 << count) - 1) as u32, Ordering::Relaxed);
     NAMESPACE.store(namespace as u32, Ordering::Relaxed);
+    // The main thread's thread-local variables.
+    match tls::Block::new() {
+        // SAFETY: a block for this thread, kept for the program's life.
+        Some(block) => unsafe {
+            syscall::call(Syscall::ThreadSetPointer, [block.pointer as u64, 0, 0, 0, 0, 0]);
+            crate::mem::forget(block);
+        },
+        None => exit(134),
+    }
     unsafe extern "C" {
         fn main(argc: isize, argv: *const *const u8) -> i32;
     }
@@ -38,10 +49,11 @@ pub extern "C" fn _start(startup_handles: u64, namespace: u64) -> ! {
     exit(code)
 }
 
-/// End the program.
+/// End the program: every thread.
 pub fn exit(code: i32) -> ! {
-    // SAFETY: `thread_exit` takes a plain number and never returns.
-    unsafe { syscall::call(Syscall::ThreadExit, [code as i64 as u64, 0, 0, 0, 0, 0]) };
+    crate::sys::stdio::flush_stderr();
+    // SAFETY: `process_exit` takes a plain number and never returns.
+    unsafe { syscall::call(Syscall::ProcessExit, [code as i64 as u64, 0, 0, 0, 0, 0]) };
     loop {
         crate::hint::spin_loop();
     }
