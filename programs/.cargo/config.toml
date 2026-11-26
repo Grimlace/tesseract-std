@@ -1,0 +1,12 @@
+[build]
+# std for Tesseract (`../x86_64-tesseract.json`), built from the sources
+# `cargo xtask` patches into its toolchain copy (`os/target/tesseract-toolchain`):
+# xtask sets RUSTC to that copy's rustc, and RUSTC_BOOTSTRAP=1.
+target = "../x86_64-tesseract.json"
+target-dir = "../../target/std"
+
+[unstable]
+build-std = ["std", "panic_abort"]
+# No libc: compiler-builtins brings memcpy and the rest.
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true

@@ -1,0 +1,182 @@
+--- a/std/build.rs
++++ b/std/build.rs
+@@ -34,6 +34,7 @@
+         || target_os == "fuchsia"
+         || (target_vendor == "fortanix" && target_env == "sgx")
+         || target_os == "motor"
++        || target_os == "tesseract"
+         || target_os == "hermit"
+         || target_os == "trusty"
+         || target_os == "l4re"
+--- a/std/Cargo.toml
++++ b/std/Cargo.toml
+@@ -62,7 +62,7 @@
+ rand = { version = "0.9.0", default-features = false, features = ["alloc"] }
+ rand_xorshift = "0.4.0"
+ 
+-[target.'cfg(any(all(target_family = "wasm", not(any(unix, target_os = "wasi"))), target_os = "xous", target_os = "vexos", all(target_vendor = "fortanix", target_env = "sgx")))'.dependencies]
++[target.'cfg(any(all(target_family = "wasm", not(any(unix, target_os = "wasi"))), target_os = "xous", target_os = "vexos", target_os = "tesseract", all(target_vendor = "fortanix", target_env = "sgx")))'.dependencies]
+ dlmalloc = { version = "0.2.10", features = ['rustc-dep-of-std'] }
+ 
+ [target.x86_64-fortanix-unknown-sgx.dependencies]
+@@ -73,6 +73,9 @@
+ [target.'cfg(target_os = "motor")'.dependencies]
+ moto-rt = { version = "0.16", features = ['rustc-dep-of-std'], public = true }
+ 
++[target.'cfg(target_os = "tesseract")'.dependencies]
++tesseract-abi = { path = "../tesseract-abi", features = ['rustc-dep-of-std'] }
++
+ [target.'cfg(target_os = "hermit")'.dependencies]
+ hermit-abi = { version = "0.5.0", features = [
+     'rustc-dep-of-std',
+--- a/std/src/os/mod.rs
++++ b/std/src/os/mod.rs
+@@ -157,6 +157,8 @@
+ pub mod macos;
+ #[cfg(target_os = "motor")]
+ pub mod motor;
++#[cfg(target_os = "tesseract")]
++pub mod tesseract;
+ #[cfg(target_os = "netbsd")]
+ pub mod netbsd;
+ #[cfg(target_os = "nto")]
+--- a/std/src/sys/alloc/mod.rs
++++ b/std/src/sys/alloc/mod.rs
+@@ -83,6 +83,9 @@
+     target_os = "hermit" => {
+         mod hermit;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++    }
+     target_os = "motor" => {
+         mod motor;
+     }
+--- a/std/src/sys/exit.rs
++++ b/std/src/sys/exit.rs
+@@ -82,6 +82,9 @@
+         target_os = "motor" => {
+             moto_rt::process::exit(code)
+         }
++        target_os = "tesseract" => {
++            crate::sys::pal::exit(code)
++        }
+         all(target_vendor = "fortanix", target_env = "sgx") => {
+             crate::sys::pal::abi::exit_with_code(code as _)
+         }
+--- a/std/src/sys/io/error/mod.rs
++++ b/std/src/sys/io/error/mod.rs
+@@ -3,6 +3,10 @@
+         mod hermit;
+         pub use hermit::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::*;
+--- a/std/src/sys/os_str/mod.rs
++++ b/std/src/sys/os_str/mod.rs
+@@ -5,7 +5,7 @@
+         mod wtf8;
+         pub use wtf8::{Buf, Slice};
+     }
+-    any(target_os = "motor") => {
++    any(target_os = "motor", target_os = "tesseract") => {
+         mod utf8;
+         pub use utf8::{Buf, Slice};
+     }
+--- a/std/src/sys/pal/mod.rs
++++ b/std/src/sys/pal/mod.rs
+@@ -20,6 +20,10 @@
+         mod hermit;
+         pub use self::hermit::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use self::tesseract::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use self::motor::*;
+--- a/std/src/sys/path/unix.rs
++++ b/std/src/sys/path/unix.rs
+@@ -58,7 +58,7 @@
+ }
+ 
+ pub(crate) fn is_absolute(path: &Path) -> bool {
+-    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor")) {
++    if cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor", target_os = "tesseract")) {
+         path.has_root()
+     } else {
+         path.has_root() && path.prefix().is_some()
+--- a/std/src/sys/personality/mod.rs
++++ b/std/src/sys/personality/mod.rs
+@@ -17,7 +17,7 @@
+     target_os = "emscripten" => {
+         mod emcc;
+     }
+-    any(target_env = "msvc", target_family = "wasm", target_os = "motor") => {
++    any(target_env = "msvc", target_family = "wasm", target_os = "motor", target_os = "tesseract") => {
+         // This is required by the compiler to exist (e.g., it's a lang item),
+         // but it's never actually called by the compiler because
+         // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+--- a/std/src/sys/random/mod.rs
++++ b/std/src/sys/random/mod.rs
+@@ -62,6 +62,10 @@
+         mod redox;
+         pub use redox::fill_bytes;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::fill_bytes;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::fill_bytes;
+--- a/std/src/sys/stdio/mod.rs
++++ b/std/src/sys/stdio/mod.rs
+@@ -13,6 +13,10 @@
+         mod sgx;
+         pub use sgx::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     target_os = "motor" => {
+         mod motor;
+         pub use motor::*;
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -30,6 +30,7 @@
+         target_os = "zkvm",
+         target_os = "trusty",
+         target_os = "vexos",
++        target_os = "tesseract",
+     ) => {
+         mod no_threads;
+         pub use no_threads::{EagerStorage, LazyStorage, thread_local_inner};
+@@ -100,6 +101,7 @@
+             target_os = "zkvm",
+             target_os = "trusty",
+             target_os = "vexos",
++            target_os = "tesseract",
+         ) => {
+             pub(crate) fn enable() {
+                 // FIXME: Right now there is no concept of "thread exit" on
+--- a/std/src/sys/time/mod.rs
++++ b/std/src/sys/time/mod.rs
+@@ -3,6 +3,10 @@
+         mod hermit;
+         use hermit as imp;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        use tesseract as imp;
++    }
+     target_os = "motor" => {
+         use moto_rt::time as imp;
+     }
