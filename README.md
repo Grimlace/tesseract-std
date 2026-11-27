@@ -12,7 +12,16 @@ hard-linked, so it costs no disk, and its library sources carry the port:
   Tesseract's code (its arm in each per-OS switch). Kept small.
 - `library/`: that code, as new files laid over the sources.
   - `std/src/sys/pal/tesseract`: the entry point (`_start`), exit,
-    syscalls, futexes, and thread-local blocks (`tls.rs`).
+    syscalls, futexes, thread-local blocks (`tls.rs`), and talking to
+    services:
+    - `ipc.rs`: handles, channels, the wire encoding and calls, written out
+      by hand, since std can't depend on the OS's crates;
+    - `services.rs`: the namespace and the services std uses;
+    - `mounts.rs`: which mount a path is on;
+    - `info.rs`: the arguments, environment and working directory a
+      program starts with.
+  - `sys/fs`, `sys/net/connection`, `sys/process`, `sys/args`, `sys/env`,
+    `sys/paths`: files, sockets, `Command` and the rest, over those.
   - `sys/thread/tesseract.rs`: `std::thread`.
   - `sys/alloc/tesseract.rs`: the heap, dlmalloc over `vm_allocate`.
   - `sys/stdio/tesseract.rs`: stdout and stderr go to the kernel log.
@@ -43,8 +52,16 @@ The steps are in `docs` (decisions D15).
    - Native `thread_local!` (the FS register), with destructors.
    - `process::exit` ends every thread, and a fault in one thread kills the
      process.
-3. Services: `fs` over `files`, `net` over `net`, `Command`, stdin,
-   `SystemTime` from `clock`, and randomness from `rng`.
+3. Done: services.
+   - `fs` over `files`: namespace entries named like paths (`/data`) are the
+     directories.
+   - `net` over `net`: TCP, listening, UDP, name lookup.
+   - `SystemTime` from `clock`, and randomness from `rng`.
+   - Arguments, the environment and the working directory, from an info
+     block `process_create` carries.
+   - `Command`: a program by name, sharing the parent's namespace.
+   - Not yet: pipes (so not `output()`), killing a child, stdin, symbolic
+     links, and a connection's local address.
 4. wasmtime with Cranelift, and `kirin-pkg`, on the OS.
 
 ## Working on it

@@ -1,0 +1,392 @@
+//! Starting programs. A program is a boot module, by name, for now
+//! (`process_create`; the store comes later): `Command::new("std-test")`,
+//! or a path whose last part is the name. The child gets its arguments,
+//! environment and working directory in its info block
+//! (`pal::tesseract::info`), and a share of this program's namespace
+//! (`share`), so it sees what this one sees. Its output goes where this
+//! one's does (the log).
+//!
+//! Not here (yet): pipes (`Stdio::piped`, and so `output`), and killing a
+//! child.
+
+use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
+pub use crate::ffi::OsString as EnvKey;
+use crate::ffi::{OsStr, OsString};
+use crate::num::NonZero;
+use crate::path::Path;
+use crate::process::StdioPipes;
+use crate::sys::fs::File;
+use crate::sys::ipc::{Handle, status};
+use crate::sys::syscall::call;
+use crate::{fmt, io};
+use tesseract_abi::{ExitInfo, Status, Syscall, signals};
+
+////////////////////////////////////////////////////////////////////////////////
+// Command
+////////////////////////////////////////////////////////////////////////////////
+
+pub struct Command {
+    program: OsString,
+    args: Vec<OsString>,
+    env: CommandEnv,
+
+    cwd: Option<OsString>,
+    stdin: Option<Stdio>,
+    stdout: Option<Stdio>,
+    stderr: Option<Stdio>,
+}
+
+#[derive(Debug)]
+pub enum Stdio {
+    Inherit,
+    Null,
+    MakePipe,
+    ParentStdout,
+    ParentStderr,
+    #[allow(dead_code)] // This variant exists only for the Debug impl
+    InheritFile(File),
+}
+
+impl Command {
+    pub fn new(program: &OsStr) -> Command {
+        Command {
+            program: program.to_owned(),
+            args: vec![program.to_owned()],
+            env: Default::default(),
+            cwd: None,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    pub fn arg(&mut self, arg: &OsStr) {
+        self.args.push(arg.to_owned());
+    }
+
+    pub fn env_mut(&mut self) -> &mut CommandEnv {
+        &mut self.env
+    }
+
+    pub fn cwd(&mut self, dir: &OsStr) {
+        self.cwd = Some(dir.to_owned());
+    }
+
+    pub fn stdin(&mut self, stdin: Stdio) {
+        self.stdin = Some(stdin);
+    }
+
+    pub fn stdout(&mut self, stdout: Stdio) {
+        self.stdout = Some(stdout);
+    }
+
+    pub fn stderr(&mut self, stderr: Stdio) {
+        self.stderr = Some(stderr);
+    }
+
+    pub fn get_program(&self) -> &OsStr {
+        &self.program
+    }
+
+    pub fn get_args(&self) -> CommandArgs<'_> {
+        let mut iter = self.args.iter();
+        iter.next();
+        CommandArgs { iter }
+    }
+
+    pub fn get_envs(&self) -> CommandEnvs<'_> {
+        self.env.iter()
+    }
+
+    pub fn get_env_clear(&self) -> bool {
+        self.env.does_clear()
+    }
+
+    pub fn get_resolved_envs(&self) -> CommandResolvedEnvs {
+        CommandResolvedEnvs::new(self.env.capture())
+    }
+
+    pub fn get_current_dir(&self) -> Option<&Path> {
+        self.cwd.as_ref().map(|cs| Path::new(cs))
+    }
+
+    pub fn spawn(
+        &mut self,
+        default: Stdio,
+        _needs_stdin: bool,
+    ) -> io::Result<(Process, StdioPipes)> {
+        let piped = |s: &Option<Stdio>| matches!(s.as_ref().unwrap_or(&default), Stdio::MakePipe);
+        if piped(&self.stdin) || piped(&self.stdout) || piped(&self.stderr) {
+            return Err(io::const_error!(io::ErrorKind::Unsupported, "pipes to child processes aren't supported yet"));
+        }
+        let text = |s: &OsStr| s.to_str().map(String::from).ok_or(io::const_error!(io::ErrorKind::InvalidInput, "not UTF-8"));
+        let program = text(&self.program)?;
+        // A path names the program by its last part.
+        let name = program.rsplit('/').next().unwrap_or(&program);
+        let cwd = match &self.cwd {
+            Some(dir) => crate::sys::mounts::absolute_text(Path::new(dir))?,
+            None => crate::sys::paths::cwd(),
+        };
+        let info = crate::sys::info::Info {
+            args: self.args.iter().map(|a| text(a)).collect::<io::Result<_>>()?,
+            env: self.env.capture().iter().map(|(k, v)| Ok((text(k)?, text(v)?))).collect::<io::Result<_>>()?,
+            cwd,
+        }
+        .encode();
+        let block = [info.as_ptr() as u64, info.len() as u64];
+        // What this program sees, if its namespace can share itself.
+        let namespace = crate::sys::services::share().ok().map(|c| c.0.into_raw()).unwrap_or(0);
+        // SAFETY: the kernel reads the name and the info block; the
+        // namespace handle moves to the child.
+        let r = status(unsafe {
+            call(Syscall::ProcessCreate, [name.as_ptr() as u64, name.len() as u64, 0, 0, namespace as u64, &raw const block as u64])
+        });
+        match r {
+            Ok(h) => Ok((Process { handle: Handle::from_raw(h as u32), status: None }, StdioPipes { stdin: None, stdout: None, stderr: None })),
+            Err(s) => {
+                if namespace != 0 {
+                    drop(Handle::from_raw(namespace));
+                }
+                Err(match s {
+                    Status::InvalidArgs => io::const_error!(io::ErrorKind::NotFound, "no program by that name"),
+                    s => crate::sys::ipc::io_error(s),
+                })
+            }
+        }
+    }
+}
+
+pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    Err(io::const_error!(io::ErrorKind::Unsupported, "capturing a child's output needs pipes, which aren't supported yet"))
+}
+
+impl From<ChildPipe> for Stdio {
+    fn from(pipe: ChildPipe) -> Stdio {
+        pipe.diverge()
+    }
+}
+
+impl From<io::Stdout> for Stdio {
+    fn from(_: io::Stdout) -> Stdio {
+        Stdio::ParentStdout
+    }
+}
+
+impl From<io::Stderr> for Stdio {
+    fn from(_: io::Stderr) -> Stdio {
+        Stdio::ParentStderr
+    }
+}
+
+impl From<File> for Stdio {
+    fn from(file: File) -> Stdio {
+        Stdio::InheritFile(file)
+    }
+}
+
+impl fmt::Debug for Command {
+    // show all attributes
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            let mut debug_command = f.debug_struct("Command");
+            debug_command.field("program", &self.program).field("args", &self.args);
+            if !self.env.is_unchanged() {
+                debug_command.field("env", &self.env);
+            }
+
+            if self.cwd.is_some() {
+                debug_command.field("cwd", &self.cwd);
+            }
+
+            if self.stdin.is_some() {
+                debug_command.field("stdin", &self.stdin);
+            }
+            if self.stdout.is_some() {
+                debug_command.field("stdout", &self.stdout);
+            }
+            if self.stderr.is_some() {
+                debug_command.field("stderr", &self.stderr);
+            }
+
+            debug_command.finish()
+        } else {
+            if let Some(ref cwd) = self.cwd {
+                write!(f, "cd {cwd:?} && ")?;
+            }
+            if self.env.does_clear() {
+                write!(f, "env -i ")?;
+                // Altered env vars will be printed next, that should exactly work as expected.
+            } else {
+                // Removed env vars need the command to be wrapped in `env`.
+                let mut any_removed = false;
+                for (key, value_opt) in self.get_envs() {
+                    if value_opt.is_none() {
+                        if !any_removed {
+                            write!(f, "env ")?;
+                            any_removed = true;
+                        }
+                        write!(f, "-u {} ", key.to_string_lossy())?;
+                    }
+                }
+            }
+            // Altered env vars can just be added in front of the program.
+            for (key, value_opt) in self.get_envs() {
+                if let Some(value) = value_opt {
+                    write!(f, "{}={value:?} ", key.to_string_lossy())?;
+                }
+            }
+            if self.program != self.args[0] {
+                write!(f, "[{:?}] ", self.program)?;
+            }
+            write!(f, "{:?}", self.args[0])?;
+
+            for arg in &self.args[1..] {
+                write!(f, " {:?}", arg)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// How a child ended: its exit code, or killed by the kernel (a fault).
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub struct ExitStatus {
+    code: i64,
+    killed: bool,
+}
+
+impl ExitStatus {
+    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
+        if self.code == 0 && !self.killed { Ok(()) } else { Err(ExitStatusError(*self)) }
+    }
+
+    pub fn code(&self) -> Option<i32> {
+        (!self.killed).then_some(self.code as i32)
+    }
+}
+
+impl fmt::Display for ExitStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.killed { write!(f, "killed by a fault") } else { write!(f, "exit status: {}", self.code) }
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct ExitStatusError(ExitStatus);
+
+impl Into<ExitStatus> for ExitStatusError {
+    fn into(self) -> ExitStatus {
+        self.0
+    }
+}
+
+impl ExitStatusError {
+    pub fn code(self) -> Option<NonZero<i32>> {
+        self.0.code().and_then(NonZero::new)
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct ExitCode(u8);
+
+impl ExitCode {
+    pub const SUCCESS: ExitCode = ExitCode(0);
+    pub const FAILURE: ExitCode = ExitCode(1);
+
+    pub fn as_i32(&self) -> i32 {
+        self.0 as i32
+    }
+}
+
+impl From<u8> for ExitCode {
+    fn from(code: u8) -> Self {
+        Self(code)
+    }
+}
+
+pub struct Process {
+    handle: Handle,
+    status: Option<ExitStatus>,
+}
+
+impl Process {
+    /// The child's handle in this program (processes have no global ids).
+    pub fn id(&self) -> u32 {
+        self.handle.raw()
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        Err(io::const_error!(io::ErrorKind::Unsupported, "killing a process isn't supported yet"))
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        loop {
+            if let Some(s) = self.try_wait()? {
+                return Ok(s);
+            }
+            self.handle.wait(signals::TERMINATED, u64::MAX).map_err(crate::sys::ipc::io_error)?;
+        }
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if let Some(s) = self.status {
+            return Ok(Some(s));
+        }
+        let mut info = ExitInfo::default();
+        // SAFETY: the kernel writes one `ExitInfo`.
+        match status(unsafe { call(Syscall::ProcessStatus, [self.handle.raw() as u64, &raw mut info as u64, 0, 0, 0, 0]) }) {
+            Ok(_) => {
+                let s = ExitStatus { code: info.code, killed: info.how == ExitInfo::KILLED };
+                self.status = Some(s);
+                Ok(Some(s))
+            }
+            Err(Status::ShouldWait) => Ok(None),
+            Err(s) => Err(crate::sys::ipc::io_error(s)),
+        }
+    }
+}
+
+pub struct CommandArgs<'a> {
+    iter: crate::slice::Iter<'a, OsString>,
+}
+
+impl<'a> Iterator for CommandArgs<'a> {
+    type Item = &'a OsStr;
+    fn next(&mut self) -> Option<&'a OsStr> {
+        self.iter.next().map(|os| &**os)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.iter.size_hint()
+    }
+}
+
+impl<'a> ExactSizeIterator for CommandArgs<'a> {
+    fn len(&self) -> usize {
+        self.iter.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.iter.is_empty()
+    }
+}
+
+impl<'a> fmt::Debug for CommandArgs<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter.clone()).finish()
+    }
+}
+
+pub type ChildPipe = crate::sys::pipe::Pipe;
+
+pub fn read_output(
+    out: ChildPipe,
+    _stdout: &mut Vec<u8>,
+    _err: ChildPipe,
+    _stderr: &mut Vec<u8>,
+) -> io::Result<()> {
+    match out.diverge() {}
+}
+
+/// Processes have no global ids; 0 for every one.
+pub fn getpid() -> u32 {
+    0
+}

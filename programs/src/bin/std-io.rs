@@ -1,0 +1,209 @@
+//! std's services, checked from the inside (step 3): files under the
+//! namespace's mounts, sockets through `net`, the wall clock, arguments,
+//! the environment, the working directory, and `Command` (this program
+//! starts itself as a child). `std-host` (userspace) runs it in a
+//! namespace with `/data`, `net`, `clock` and `rng`, against the hosts
+//! `cargo xtask test` puts on QEMU's network. Exits with the number of
+//! failed checks.
+
+#![feature(tesseract_os)]
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("child") {
+        std::process::exit(child(&args));
+    }
+    let mut failed = 0;
+    let mut check = |name: &str, ok: bool| {
+        if !ok {
+            eprintln!("FAILED: {name}");
+            failed += 1;
+        }
+    };
+    check("started without arguments", args.is_empty());
+    environment(&mut check);
+    files(&mut check);
+    clock(&mut check);
+    network(&mut check);
+    processes(&mut check);
+    println!("{failed} checks failed");
+    std::process::exit(failed);
+}
+
+/// The child `processes` starts: what it got, in a file, and code 3.
+fn child(args: &[String]) -> i32 {
+    let var = std::env::var("CHILD_VAR").unwrap_or_default();
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    // Relative: in the working directory it was given.
+    match fs::write(&args[2], format!("{} {var} {cwd}", args[1..].join(","))) {
+        Ok(()) => 3,
+        Err(_) => 4,
+    }
+}
+
+/// A file's text, or "" if it can't be read.
+fn text(path: &str) -> String {
+    fs::read_to_string(path).unwrap_or_default()
+}
+
+fn environment(check: &mut impl FnMut(&str, bool)) {
+    check("no variables to start with", std::env::vars().count() == 0);
+    // SAFETY: one thread so far.
+    unsafe { std::env::set_var("GREETING", "hello") };
+    check("set_var and var", std::env::var("GREETING").as_deref() == Ok("hello"));
+    unsafe { std::env::remove_var("GREETING") };
+    check("remove_var", std::env::var("GREETING").is_err());
+    check("the working directory starts at /", std::env::current_dir().is_ok_and(|d| d.as_os_str() == "/"));
+    let names = std::os::tesseract::service_names().unwrap_or_default();
+    check("the namespace lists its services", ["/data", "net", "clock", "rng"].iter().all(|n| names.iter().any(|m| m == n)));
+    // Hash maps take their keys from `rng` now.
+    let m: HashMap<u32, u32> = (0..100).map(|i| (i, i * i)).collect();
+    check("a HashMap with keys from the rng service", m[&9] == 81);
+}
+
+fn files(check: &mut impl FnMut(&str, bool)) {
+    let _ = fs::remove_dir_all("/data/t");
+    check("/ lists the mounts", fs::read_dir("/").is_ok_and(|d| d.filter_map(Result::ok).any(|e| e.file_name() == "data")));
+    check("/ can't be written", fs::write("/x", b"no").is_err_and(|e| e.kind() == ErrorKind::PermissionDenied));
+    check("a path outside the mounts doesn't exist", fs::metadata("/nowhere/x").is_err_and(|e| e.kind() == ErrorKind::NotFound));
+    check("create_dir_all", fs::create_dir_all("/data/t/a/b").is_ok() && fs::metadata("/data/t/a/b").is_ok_and(|m| m.is_dir()));
+    check("fs::write and fs::read_to_string", fs::write("/data/t/hello.txt", "hello, files").is_ok() && text("/data/t/hello.txt") == "hello, files");
+    check("metadata: a file and its size", fs::metadata("/data/t/hello.txt").is_ok_and(|m| m.is_file() && m.len() == 12));
+
+    // A file opened once: seek, overwrite, append.
+    let mut f = OpenOptions::new().read(true).write(true).open("/data/t/hello.txt").unwrap();
+    f.seek(SeekFrom::Start(7)).unwrap();
+    f.write_all(b"FILES").unwrap();
+    let mut s = String::new();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.read_to_string(&mut s).unwrap();
+    check("seek and write in place", s == "hello, FILES");
+    drop(f);
+    let mut a = OpenOptions::new().append(true).open("/data/t/hello.txt").unwrap();
+    a.write_all(b"!").unwrap();
+    check("append", text("/data/t/hello.txt") == "hello, FILES!");
+    check("create_new refuses an existing file", File::create_new("/data/t/hello.txt").is_err_and(|e| e.kind() == ErrorKind::AlreadyExists));
+    check("opening a missing file", File::open("/data/t/missing").is_err_and(|e| e.kind() == ErrorKind::NotFound));
+    check("File::create truncates", File::create("/data/t/hello.txt").is_ok() && fs::metadata("/data/t/hello.txt").is_ok_and(|m| m.len() == 0));
+
+    // Bigger than one message: written and read in chunks.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    check("a 300 KB file round trip", fs::write("/data/t/big.bin", &big).is_ok() && fs::read("/data/t/big.bin").is_ok_and(|b| b == big));
+    check("fs::copy", fs::copy("/data/t/big.bin", "/data/t/a/copy.bin").is_ok_and(|n| n == big.len() as u64) && fs::read("/data/t/a/copy.bin").is_ok_and(|b| b == big));
+
+    let mut names: Vec<String> = fs::read_dir("/data/t").map(|d| d.filter_map(Result::ok).map(|e| e.file_name().into_string().unwrap()).collect()).unwrap_or_default();
+    names.sort();
+    check("read_dir", names == ["a", "big.bin", "hello.txt"]);
+    check("rename", fs::rename("/data/t/big.bin", "/data/t/a/b/moved.bin").is_ok() && fs::metadata("/data/t/a/b/moved.bin").is_ok() && !fs::exists("/data/t/big.bin").unwrap_or(true));
+    check("remove_dir refuses a full directory", fs::remove_dir("/data/t/a").is_err());
+    check("remove_file", fs::remove_file("/data/t/a/copy.bin").is_ok() && !fs::exists("/data/t/a/copy.bin").unwrap_or(true));
+
+    // Relative paths, from the working directory.
+    check("set_current_dir", std::env::set_current_dir("/data/t").is_ok() && std::env::current_dir().is_ok_and(|d| d.as_os_str() == "/data/t"));
+    check("relative paths and ..", fs::write("a/../rel.txt", "relative").is_ok() && text("/data/t/rel.txt") == "relative");
+    check("canonicalize", fs::canonicalize("a/b/../b").is_ok_and(|p| p.as_os_str() == "/data/t/a/b"));
+    std::env::set_current_dir("/").unwrap();
+    check("remove_dir_all", fs::remove_dir_all("/data/t").is_ok() && !fs::exists("/data/t").unwrap_or(true));
+}
+
+fn clock(check: &mut impl FnMut(&str, bool)) {
+    let now = SystemTime::now();
+    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // 2024-01-01: the machine's clock, not the time since boot.
+    check("SystemTime::now is the date", secs > 1_704_067_200);
+    let later = SystemTime::now();
+    check("…and moves forward", later >= now);
+}
+
+/// Retry `f` while the network isn't up yet (DHCP), up to 20 s.
+fn when_up<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match f() {
+            Err(e) if e.kind() == ErrorKind::NetworkDown && start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(200)),
+            other => return other,
+        }
+    }
+}
+
+fn network(check: &mut impl FnMut(&str, bool)) {
+    // HTTP by hand from QEMU's host at 10.0.2.102.
+    let http = when_up(|| {
+        let mut s = TcpStream::connect("10.0.2.102:80")?;
+        s.write_all(b"GET / HTTP/1.1\r\nHost: 10.0.2.102\r\n\r\n")?;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer)?;
+        Ok(answer)
+    });
+    check("TCP: an HTTP request by hand", http.as_ref().is_ok_and(|a| a.starts_with("HTTP/1.1 200") && a.ends_with("hello fetch")));
+    if let Err(e) = &http {
+        eprintln!("http: {e}");
+    }
+
+    // An echo (cat on the host): what goes out comes back, and a read
+    // with nothing coming times out.
+    let echo = TcpStream::connect("10.0.2.100:7").and_then(|mut s| {
+        s.write_all(b"ping over tcp")?;
+        let mut buf = [0u8; 13];
+        s.read_exact(&mut buf)?;
+        s.set_read_timeout(Some(Duration::from_millis(200)))?;
+        let started = Instant::now();
+        let timed_out = s.read(&mut [0u8; 1]).is_err_and(|e| e.kind() == ErrorKind::TimedOut) && started.elapsed() >= Duration::from_millis(200);
+        Ok((buf, timed_out, s.peer_addr()?))
+    });
+    check("TCP: an echo", echo.as_ref().is_ok_and(|(b, _, _)| b == b"ping over tcp"));
+    check("…a read timeout", echo.as_ref().is_ok_and(|(_, t, _)| *t));
+    check("…peer_addr", echo.as_ref().is_ok_and(|(_, _, p)| p.to_string() == "10.0.2.100:7"));
+    check("TCP: a refused connection", TcpStream::connect("10.0.2.2:1").is_err());
+
+    check("lookup_host: an address resolves to itself", "10.0.2.102:80".to_socket_addrs().is_ok_and(|mut a| a.next().is_some_and(|a| a.to_string() == "10.0.2.102:80")));
+
+    // UDP echo on the host (10.0.2.2:47007).
+    let udp = UdpSocket::bind("0.0.0.0:0").and_then(|u| {
+        u.set_read_timeout(Some(Duration::from_secs(5)))?;
+        u.send_to(b"ping over udp", "10.0.2.2:47007")?;
+        let mut buf = [0u8; 64];
+        let (n, from) = u.recv_from(&mut buf)?;
+        Ok((buf[..n].to_vec(), from, u.local_addr()?))
+    });
+    check("UDP: an echo", udp.as_ref().is_ok_and(|(b, from, _)| b == b"ping over udp" && from.to_string() == "10.0.2.2:47007"));
+    check("…a local port was given", udp.as_ref().is_ok_and(|(_, _, local)| local.port() != 0));
+
+    // Listening: nobody connects here; a non-blocking accept says so.
+    let listener = TcpListener::bind("0.0.0.0:8090");
+    check("TCP: listening", listener.is_ok());
+    if let Ok(l) = listener {
+        l.set_nonblocking(true).unwrap();
+        check("…a non-blocking accept with nobody there", l.accept().is_err_and(|e| e.kind() == ErrorKind::WouldBlock));
+        check("…the port is taken while it listens", TcpListener::bind("0.0.0.0:8090").is_err_and(|e| e.kind() == ErrorKind::AddrInUse));
+    }
+}
+
+fn processes(check: &mut impl FnMut(&str, bool)) {
+    let _ = fs::remove_file("/data/child.txt");
+    let status = Command::new("std-io").args(["child", "child.txt"]).env("CHILD_VAR", "42").current_dir("/data").status();
+    check("Command: a child runs and its exit code comes back", status.as_ref().is_ok_and(|s| s.code() == Some(3)));
+    if let Err(e) = &status {
+        eprintln!("command: {e}");
+    }
+    check("…with its arguments, a variable, its directory, and this namespace", text("/data/child.txt") == "child,child.txt 42 /data");
+    let mut child = Command::new("std-io").args(["child", "/data/child2.txt"]).spawn().unwrap();
+    let mut waited = false;
+    for _ in 0..500 {
+        if child.try_wait().is_ok_and(|s| s.is_some()) {
+            waited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check("spawn and try_wait", waited && child.wait().is_ok_and(|s| s.code() == Some(3)));
+    check("no program by that name", Command::new("no-such-program").status().is_err_and(|e| e.kind() == ErrorKind::NotFound));
+    check("output() needs pipes: refused, not wrong", Command::new("std-io").output().is_err_and(|e| e.kind() == ErrorKind::Unsupported));
+}

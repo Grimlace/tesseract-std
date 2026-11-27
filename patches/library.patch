@@ -52,6 +52,48 @@
      target_os = "motor" => {
          mod motor;
      }
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -7,6 +7,7 @@
+     target_family = "windows",
+     target_os = "hermit",
+     target_os = "motor",
++    target_os = "tesseract",
+     target_os = "uefi",
+     target_os = "wasi",
+     target_os = "xous",
+@@ -33,6 +34,10 @@
+         mod motor;
+         pub use motor::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     target_os = "uefi" => {
+         mod uefi;
+         pub use uefi::*;
+--- a/std/src/sys/env/mod.rs
++++ b/std/src/sys/env/mod.rs
+@@ -6,6 +6,7 @@
+     target_family = "unix",
+     target_os = "hermit",
+     target_os = "motor",
++    target_os = "tesseract",
+     all(target_vendor = "fortanix", target_env = "sgx"),
+     target_os = "solid_asp3",
+     target_os = "uefi",
+@@ -31,6 +32,10 @@
+         mod motor;
+         pub use motor::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     all(target_vendor = "fortanix", target_env = "sgx") => {
+         mod sgx;
+         pub use sgx::*;
 --- a/std/src/sys/exit.rs
 +++ b/std/src/sys/exit.rs
 @@ -82,6 +82,9 @@
@@ -64,6 +106,19 @@
          all(target_vendor = "fortanix", target_env = "sgx") => {
              crate::sys::pal::abi::exit_with_code(code as _)
          }
+--- a/std/src/sys/fs/mod.rs
++++ b/std/src/sys/fs/mod.rs
+@@ -33,6 +33,10 @@
+         mod motor;
+         use motor as imp;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        use tesseract as imp;
++    }
+     target_os = "solid_asp3" => {
+         mod solid;
+         use solid as imp;
 --- a/std/src/sys/io/error/mod.rs
 +++ b/std/src/sys/io/error/mod.rs
 @@ -3,6 +3,10 @@
@@ -77,6 +132,19 @@
      target_os = "motor" => {
          mod motor;
          pub use motor::*;
+--- a/std/src/sys/net/connection/mod.rs
++++ b/std/src/sys/net/connection/mod.rs
+@@ -21,6 +21,10 @@
+         mod motor;
+         pub use motor::*;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::*;
++    }
+     target_os = "xous" => {
+         mod xous;
+         pub use xous::*;
 --- a/std/src/sys/os_str/mod.rs
 +++ b/std/src/sys/os_str/mod.rs
 @@ -5,7 +5,7 @@
@@ -112,6 +180,20 @@
          path.has_root()
      } else {
          path.has_root() && path.prefix().is_some()
+--- a/std/src/sys/paths/mod.rs
++++ b/std/src/sys/paths/mod.rs
+@@ -8,6 +8,11 @@
+             pub use super::unsupported::{chdir, SplitPaths, split_paths, JoinPathsError, join_paths, current_exe, home_dir};
+         }
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub(crate) use tesseract::cwd;
++        use tesseract as imp;
++    }
+     target_os = "motor" => {
+         mod motor;
+         #[expect(dead_code)]
 --- a/std/src/sys/personality/mod.rs
 +++ b/std/src/sys/personality/mod.rs
 @@ -17,7 +17,7 @@
@@ -123,6 +205,19 @@
          // This is required by the compiler to exist (e.g., it's a lang item),
          // but it's never actually called by the compiler because
          // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+--- a/std/src/sys/process/mod.rs
++++ b/std/src/sys/process/mod.rs
+@@ -15,6 +15,10 @@
+         mod motor;
+         use motor as imp;
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        use tesseract as imp;
++    }
+     _ => {
+         mod unsupported;
+         use unsupported as imp;
 --- a/std/src/sys/random/mod.rs
 +++ b/std/src/sys/random/mod.rs
 @@ -62,6 +62,10 @@

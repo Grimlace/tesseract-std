@@ -9,6 +9,10 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 pub mod futex;
+pub mod info;
+pub mod ipc;
+pub mod mounts;
+pub mod services;
 pub mod syscall;
 pub mod tls;
 
