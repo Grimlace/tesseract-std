@@ -87,8 +87,11 @@ The steps are in `docs` (decisions D15).
        quotes, `$vars`, `cd`, `mkdir`, `cp`, `echo`, and programs by name.
 
      What it builds runs, and a second build finds it built.
-   - Next: builds into the OS's `/store`, through a builder that alone may
-     write it.
+   - Done: steps in Kirin (decisions D2), and `pkg:install … os` builds
+     into `/store` and makes a generation of the profile (`/system/profile`
+     links to it, decisions D3), through the files service's `builder`
+     role.
+   - Next: a builder service that alone holds that role.
 
 ## Working on it
 
