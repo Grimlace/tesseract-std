@@ -91,7 +91,8 @@ The steps are in `docs` (decisions D15).
      into `/store` and makes a generation of the profile (`/system/profile`
      links to it, decisions D3), through the files service's `builder`
      role.
-   - Next: a builder service that alone holds that role.
+   - Done: the builder service holds that role alone. `kirin` hands it a
+     package's folder when it can't change `/store` itself.
 
 ## Working on it
 

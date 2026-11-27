@@ -93,13 +93,13 @@ fn environment(check: &mut impl FnMut(&str, bool)) {
 
 fn files(check: &mut impl FnMut(&str, bool)) {
     let _ = fs::remove_dir_all("/data/t");
-    // `/` is the whole tree, as the builder sees it; `/data` is mounted
-    // over it.
+    // `/` is the whole tree, read-only; `/data` is mounted over it.
     check("/ is the tree mounted there", fs::read_dir("/").is_ok_and(|d| {
         let names: Vec<_> = d.filter_map(Result::ok).map(|e| e.file_name()).collect();
         names.iter().any(|n| n == "store") && names.iter().any(|n| n == "system")
     }));
     check("/data is the mount over it, not /'s own", fs::write("/data/where", "app data").is_ok() && fs::metadata("/home/apps/std-io/where").is_ok());
+    check("/ can't be written", fs::write("/x", b"no").is_err_and(|e| e.kind() == ErrorKind::ReadOnlyFilesystem));
     check("a path outside the mounts doesn't exist", fs::metadata("/nowhere/x").is_err_and(|e| e.kind() == ErrorKind::NotFound));
     check("create_dir_all", fs::create_dir_all("/data/t/a/b").is_ok() && fs::metadata("/data/t/a/b").is_ok_and(|m| m.is_dir()));
     check("fs::write and fs::read_to_string", fs::write("/data/t/hello.txt", "hello, files").is_ok() && text("/data/t/hello.txt") == "hello, files");
@@ -402,8 +402,10 @@ fn packaging(check: &mut impl FnMut(&str, bool)) {
     check("…its links too", fs::read_link(format!("{tree}/link")).is_ok_and(|t| t.as_os_str() == "inner/file.txt") && text(&format!("{tree}/link")) == "from the archive");
     check("…and long names (GNU)", text(&format!("{tree}/{long}")) == "long");
 
-    // Installed into the system's store (no `KIRIN_STORE`: `/store`, as
-    // the builder, and the profile `os`), like a flake into Nix's.
+    // Installed into the system's store (no `KIRIN_STORE`), like a flake
+    // into Nix's: this program can't change `/store`, so `kirin` hands the
+    // package's folder to the builder service, which builds and installs.
+    check("only the builder may change /store", fs::write("/store/mine", b"no").is_err());
     let _ = fs::write("/data/pkg/install.kirin", "import \"./greeting.kirin\"\npkg:install $greeting os\n");
     let before = fs::read_link("/system/profile").ok();
     let installed = Command::new("kirin").arg("/data/pkg/install.kirin").stdin(Stdio::null()).output();
@@ -412,7 +414,7 @@ fn packaging(check: &mut impl FnMut(&str, bool)) {
             eprintln!("kirin: {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         }
     }
-    check("pkg:install into the system's store", installed.as_ref().is_ok_and(|o| o.status.success()));
+    check("pkg:install through the builder", installed.as_ref().is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("greeting-1.0 installed in os")));
     let at = fs::canonicalize("/system/profile/greeting").map(|p| p.display().to_string()).unwrap_or_default();
     check("…it's in /store, by its hash", at.starts_with("/store/") && at.ends_with("-greeting-1.0") && text(&format!("{at}/hello.txt")) == "hello over TLS\n");
     check("…in a new generation of the profile", fs::read_link("/system/profile").ok().is_some_and(|now| Some(&now) != before.as_ref() && now.to_string_lossy().starts_with("profiles/os-")));
