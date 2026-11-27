@@ -39,8 +39,16 @@ impl Pipe {
         &self.ch.0
     }
 
+    /// Another end on the same channel (a duplicate of its handle), as a
+    /// shell hands a child its copy. What one end has read and not
+    /// returned yet stays with it.
     pub fn try_clone(&self) -> io::Result<Self> {
-        Err(io::const_error!(io::ErrorKind::Unsupported, "pipes can't be cloned yet"))
+        use tesseract_abi::rights::{DUPLICATE, READ, TRANSFER, WAIT, WRITE};
+        let rights = READ | WRITE | WAIT | TRANSFER | DUPLICATE;
+        // SAFETY: duplicates our own handle.
+        let raw = crate::sys::ipc::status(unsafe { crate::sys::syscall::call(tesseract_abi::Syscall::HandleDup, [self.ch.0.raw() as u64, rights as u64, 0, 0, 0, 0]) })
+            .map_err(crate::sys::ipc::io_error)?;
+        Ok(Pipe::from_channel(Channel(Handle::from_raw(raw as u32))))
     }
 
     /// Read what's there without waiting: `None` if nothing is yet.

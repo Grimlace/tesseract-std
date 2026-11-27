@@ -122,6 +122,8 @@ impl Command {
         let mut codes = [STDIO_LOG; 3];
         let mut handles: Vec<Handle> = Vec::new();
         let mut ours: [Option<ChildPipe>; 3] = [None, None, None];
+        // Threads copying between files and the child (waited for with it).
+        let mut copies = Vec::new();
         let streams = [self.stdin.take(), self.stdout.take(), self.stderr.take()];
         for (i, s) in streams.into_iter().enumerate() {
             let s = s.unwrap_or(match &default {
@@ -159,7 +161,38 @@ impl Command {
                     handles.push(Handle::from_raw(p.into_raw()));
                     STDIO_HANDLE + handles.len() as u32 - 1
                 }
-                Stdio::InheritFile(_) => return Err(io::const_error!(io::ErrorKind::Unsupported, "a file as a child's standard stream isn't supported yet")),
+                // A file: a pipe to the child, and a thread here copying
+                // between it and the file (stdin: the file in; stdout,
+                // stderr: out to the file). It ends when the child closes
+                // its end.
+                Stdio::InheritFile(file) => {
+                    let (mine, theirs) = crate::sys::ipc::Channel::create()?;
+                    let pipe = ChildPipe::from_channel(mine);
+                    let to_child = i == 0;
+                    let copy = crate::thread::Builder::new()
+                        .name("std: a child's file".into())
+                        .spawn(move || {
+                            let mut buf = vec![0u8; 32 * 1024];
+                            loop {
+                                let (from, to): (&dyn Fn(&mut [u8]) -> io::Result<usize>, &dyn Fn(&[u8]) -> io::Result<usize>) =
+                                    if to_child { (&|b| file.read(b), &|b| pipe.write(b)) } else { (&|b| pipe.read(b), &|b| file.write(b)) };
+                                let n = match from(&mut buf) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => n,
+                                };
+                                let mut done = 0;
+                                while done < n {
+                                    match to(&buf[done..n]) {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(w) => done += w,
+                                    }
+                                }
+                            }
+                        })?;
+                    copies.push(copy);
+                    handles.push(theirs.0);
+                    STDIO_HANDLE + handles.len() as u32 - 1
+                }
             };
         }
         let text = |s: &OsStr| s.to_str().map(String::from).ok_or(io::const_error!(io::ErrorKind::InvalidInput, "not UTF-8"));
@@ -191,7 +224,7 @@ impl Command {
                 // They moved to the child.
                 handles.into_iter().for_each(|h| drop(h.into_raw()));
                 let [stdin, stdout, stderr] = ours;
-                Ok((Process { handle: Handle::from_raw(h as u32), status: None }, StdioPipes { stdin, stdout, stderr }))
+                Ok((Process { handle: Handle::from_raw(h as u32), status: None, copies }, StdioPipes { stdin, stdout, stderr }))
             }
             Err(s) => {
                 if namespace != 0 {
@@ -353,6 +386,9 @@ impl From<u8> for ExitCode {
 pub struct Process {
     handle: Handle,
     status: Option<ExitStatus>,
+    /// Threads copying a file to or from the child: done once it is, so
+    /// what it wrote is in the file when waiting returns.
+    copies: Vec<crate::thread::JoinHandle<()>>,
 }
 
 impl Process {
@@ -386,6 +422,9 @@ impl Process {
                 // A fault, or `kill`.
                 let s = ExitStatus { code: info.code, killed: info.how != ExitInfo::EXITED };
                 self.status = Some(s);
+                for copy in self.copies.drain(..) {
+                    let _ = copy.join();
+                }
                 Ok(Some(s))
             }
             Err(Status::ShouldWait) => Ok(None),

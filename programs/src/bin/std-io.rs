@@ -55,6 +55,7 @@ fn main() {
     network(&mut check);
     processes(&mut check);
     compiling(&mut check);
+    shell(&mut check);
     packaging(&mut check);
     println!("{failed} checks failed");
     std::process::exit(failed);
@@ -389,7 +390,7 @@ fn packaging(check: &mut impl FnMut(&str, bool)) {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&tar).unwrap();
     let _ = fs::write("/data/pkg/tree.tar.gz", gz.finish().unwrap());
-    let _ = fs::write("/data/pkg/tree.kirin", "{ name: \"tree\", version: \"1\", sources: [{ path: \"./tree.tar.gz\" }], build: [\"cp -r . $out\"] }\n");
+    let _ = fs::write("/data/pkg/tree.kirin", "{ name: \"tree\", version: \"1\", sources: [{ path: \"./tree.tar.gz\" }], build: { copy $src $out } }\n");
     let _ = fs::write("/data/pkg/build-tree.kirin", "import \"./tree.kirin\"\npkg:build $tree\n");
     let built = Command::new("kirin").arg("/data/pkg/build-tree.kirin").env("KIRIN_STORE", "/data/kirin").stdin(Stdio::null()).output();
     if let Ok(o) = &built {
@@ -401,6 +402,14 @@ fn packaging(check: &mut impl FnMut(&str, bool)) {
     check("a .tar.gz unpacks on the OS", text(&format!("{tree}/inner/file.txt")) == "from the archive");
     check("…its links too", fs::read_link(format!("{tree}/link")).is_ok_and(|t| t.as_os_str() == "inner/file.txt") && text(&format!("{tree}/link")) == "from the archive");
     check("…and long names (GNU)", text(&format!("{tree}/{long}")) == "long");
+
+    // A shell step: bash (brush) runs it on the OS too.
+    let _ = fs::write("/data/pkg/shell.kirin", r#"{ name: "shell-step", version: "1", sources: [], build: ["n=0; for i in 1 2 3; do n=$((n + i)); done; echo \"bash says $n, $(echo nested)\" > $out"] }
+"#);
+    let _ = fs::write("/data/pkg/build-shell.kirin", "import \"./shell.kirin\"\npkg:build $shell\n");
+    let built = Command::new("kirin").arg("/data/pkg/build-shell.kirin").env("KIRIN_STORE", "/data/kirin").stdin(Stdio::null()).output();
+    let at = built.as_ref().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('"').to_string()).unwrap_or_default();
+    check("a shell step runs with bash", text(&at) == "bash says 6, nested\n");
 
     // Installed into the system's store (no `KIRIN_STORE`), like a flake
     // into Nix's: this program can't change `/store`, so `kirin` hands the
@@ -465,4 +474,37 @@ fn tar_of(entries: &[(&str, Option<&[u8]>, Option<&str>)]) -> Vec<u8> {
     }
     out.extend_from_slice(&[0u8; 1024]);
     out
+}
+
+/// bash on the OS (brush, a bash-compatible shell in Rust): scripts with
+/// variables, loops, functions, redirections and pipes into programs; and
+/// std's files as a child's streams.
+fn shell(check: &mut impl FnMut(&str, bool)) {
+    let script = r#"x=$(echo hello)
+y=""
+for i in 1 2 3; do y="$y$i"; done
+echo "$x $y" > /data/bash.txt
+read a < /data/bash.txt
+echo "read: $a"
+f() { echo "fn $1"; }
+f arg
+echo piped | std-io upper
+exit 7"#;
+    let ran = Command::new("bash").args(["-c", script]).current_dir("/data").output();
+    if let Ok(o) = &ran {
+        if o.status.code() != Some(7) {
+            eprintln!("bash: {}: {}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    let out = ran.as_ref().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    check("bash runs a script, and its exit code comes back", ran.as_ref().is_ok_and(|o| o.status.code() == Some(7)));
+    check("…variables, loops, $(…), redirections, read", out.contains("read: hello 123") && text("/data/bash.txt") == "hello 123\n");
+    check("…functions", out.contains("fn arg"));
+    check("…a pipe into a program", out.contains("PIPED"));
+    check("…a missing command is 127", Command::new("bash").args(["-c", "no-such-command"]).output().is_ok_and(|o| o.status.code() == Some(127)));
+
+    // A file as a child's stdin and stdout.
+    let _ = fs::remove_file("/data/upper.txt");
+    let status = File::open("/data/bash.txt").and_then(|i| File::create("/data/upper.txt").map(|o| (i, o))).and_then(|(i, o)| Command::new("std-io").arg("upper").stdin(i).stdout(o).stderr(Stdio::null()).status());
+    check("files as a child's stdin and stdout", status.is_ok_and(|s| s.success()) && text("/data/upper.txt") == "HELLO 123\n");
 }

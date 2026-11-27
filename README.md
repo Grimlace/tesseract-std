@@ -65,6 +65,9 @@ The steps are in `docs` (decisions D15).
      chaining children, `std::io::pipe`, and `kill` all work.
    - Symbolic links: the filesystem has them, and `files` follows them
      inside a connection's view, so a link never leads out of it.
+   - A file as a child's stdin, stdout or stderr: a pipe to it, and a
+     thread copying, which waiting for the child waits for too. Pipes can
+     be cloned (a duplicate of their handle).
    - Not yet: hard links, a connection's local address, and stdin for a
      program nobody gave one.
 4. Under way: wasmtime with Cranelift, and `kirin-pkg`, on the OS.
