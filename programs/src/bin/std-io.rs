@@ -49,6 +49,7 @@ fn main() {
     };
     check("started without arguments", args.is_empty());
     environment(&mut check);
+    runtime(&mut check);
     files(&mut check);
     clock(&mut check);
     network(&mut check);
@@ -265,4 +266,44 @@ fn compiling(check: &mut impl FnMut(&str, bool)) {
     let theirs = fs::read("/data/expected-add.cwasm").unwrap_or_default();
     let same = !ours.is_empty() && theirs.len() >= ours.len() && theirs[..ours.len()] == ours[..] && theirs[ours.len()..].iter().all(|&b| b == 0);
     check("…exactly what the build machine compiles", same);
+
+    // A WASI program as text: the host compiles it (Cranelift, on the OS)
+    // and runs it; its output comes back through a pipe.
+    let program = r#"(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "compiled on the OS, run on the OS\n")
+  (func (export "_start")
+    (i32.store (i32.const 0) (i32.const 16))
+    (i32.store (i32.const 4) (i32.const 34))
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (call $exit (i32.const 5))))"#;
+    let _ = fs::write("/data/hello.wat", program);
+    let ran = Command::new("wasm").arg("/data/hello.wat").output();
+    if let Ok(o) = &ran {
+        if o.status.code() != Some(5) {
+            eprintln!("wasm: {}: {}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    check("the WebAssembly host compiles and runs a program", ran.as_ref().is_ok_and(|o| o.status.code() == Some(5)));
+    check("…and its output comes back", ran.as_ref().is_ok_and(|o| o.stdout == b"compiled on the OS, run on the OS\n"));
+    // What wasmc compiled on the OS runs too.
+    let ran = Command::new("wasm").arg("/data/add.cwasm").output();
+    check("…as does code wasmc compiled on the OS (no _start: refused, not crashed)", ran.as_ref().is_ok_and(|o| o.status.code().is_some()));
+}
+
+/// The OS's own runtime (`rt`) inside std: its generated clients reach the
+/// services through std's namespace, from any thread.
+fn runtime(check: &mut impl FnMut(&str, bool)) {
+    use rt::protocol::ChannelTransport;
+    use rt::protocol::interfaces::rng::GeneratorClient;
+    let ask = || -> Option<(u64, u64)> {
+        let mut rng = GeneratorClient::new(ChannelTransport::new(rt::namespace::open("rng").ok()?).ok()?);
+        Some((rng.next_u64().ok()?, rng.next_u64().ok()?))
+    };
+    check("rt's typed client for rng", ask().is_some_and(|(a, b)| a != b));
+    let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(ask)).collect();
+    check("…from several threads at once", threads.into_iter().all(|t| t.join().unwrap().is_some()));
+    check("rt's startup handles come from std", rt::startup_handle_count() == 0 && rt::startup_handle(0).is_none());
 }

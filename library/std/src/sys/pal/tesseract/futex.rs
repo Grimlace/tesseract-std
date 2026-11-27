@@ -30,9 +30,22 @@ pub(crate) fn timeout_ms(timeout: Option<Duration>) -> u64 {
 /// Sleep while `futex` holds `expected`, until woken or `timeout`. False
 /// if the timeout passed.
 pub fn futex_wait(futex: &Atomic<u32>, expected: u32, timeout: Option<Duration>) -> bool {
-    // SAFETY: the kernel only reads the word.
-    let r = unsafe { call(Syscall::FutexWait, [futex.as_ptr() as u64, expected as u64, timeout_ms(timeout), 0, 0, 0]) };
-    r != Status::TimedOut as i64
+    // The kernel counts in timer ticks, which can run ahead of the clock
+    // (under emulation they arrive in bursts): a timeout is over when the
+    // clock says so.
+    let deadline = timeout.and_then(|t| crate::time::Instant::now().checked_add(t));
+    let mut left = timeout;
+    loop {
+        // SAFETY: the kernel only reads the word.
+        let r = unsafe { call(Syscall::FutexWait, [futex.as_ptr() as u64, expected as u64, timeout_ms(left), 0, 0, 0]) };
+        if r != Status::TimedOut as i64 {
+            return true;
+        }
+        match deadline.map(|d| d.saturating_duration_since(crate::time::Instant::now())) {
+            Some(rest) if !rest.is_zero() => left = Some(rest),
+            _ => return false,
+        }
+    }
 }
 
 /// Wake one waiter; whether there was one.

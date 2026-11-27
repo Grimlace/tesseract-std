@@ -7,6 +7,11 @@ edition = "2024"
 description = "Programs built with Tesseract's std: its tests, for now."
 license = "MIT OR Apache-2.0"
 
+[dependencies]
+# The OS's runtime, inside std (its `std` feature): typed clients for the
+# OS's services.
+rt = { path = "../../userspace/rt", features = ["std"] }
+
 [profile.dev]
 panic = "abort"
 debug = "line-tables-only"

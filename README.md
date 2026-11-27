@@ -71,6 +71,13 @@ The steps are in `docs` (decisions D15).
      machine does, byte for byte (`std-io` checks it). wasmtime's platform
      functions are shared with the WebAssembly host (`wasm-config`'s
      `platform`).
+   - Done: the WebAssembly host is a std program (`wasm/host`). It runs
+     `.cwasm`, and compiles `.wasm` and `.wat` first. A WASI program's
+     output is the host's own, so it goes through pipes. Everything is
+     compiled for `x86_64-tesseract`, the one name wasmtime will run.
+   - Done: `rt` works inside std programs (its `std` feature), so they get
+     the OS's typed service clients.
+   - Next: `kirin-pkg` on the OS.
 
 ## Working on it
 
