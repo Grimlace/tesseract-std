@@ -53,6 +53,7 @@ fn main() {
     clock(&mut check);
     network(&mut check);
     processes(&mut check);
+    compiling(&mut check);
     println!("{failed} checks failed");
     std::process::exit(failed);
 }
@@ -248,4 +249,20 @@ fn processes(check: &mut impl FnMut(&str, bool)) {
     check("kill", forever.kill().is_ok());
     let killed = forever.wait();
     check("…and it ended, killed (no exit code)", killed.is_ok_and(|s| !s.success() && s.code().is_none()));
+}
+
+/// WebAssembly compiled on the OS (`wasmc`: wasmtime with Cranelift, built
+/// with this std) must be what the build machine compiled from the same
+/// source, byte for byte (`std-host` put that in `/data`; boot files are
+/// padded to whole pages).
+fn compiling(check: &mut impl FnMut(&str, bool)) {
+    let _ = fs::write("/data/add.wat", include_str!("../../../../wasm/modules/add.wat"));
+    let started = Instant::now();
+    let status = Command::new("wasmc").args(["/data/add.wat", "/data/add.cwasm"]).status();
+    check("wasmc compiles WebAssembly on the OS", status.as_ref().is_ok_and(|s| s.success()));
+    println!("wasmc: {:?} in {} ms", status.map(|s| s.code()), started.elapsed().as_millis());
+    let ours = fs::read("/data/add.cwasm").unwrap_or_default();
+    let theirs = fs::read("/data/expected-add.cwasm").unwrap_or_default();
+    let same = !ours.is_empty() && theirs.len() >= ours.len() && theirs[..ours.len()] == ours[..] && theirs[ours.len()..].iter().all(|&b| b == 0);
+    check("…exactly what the build machine compiles", same);
 }

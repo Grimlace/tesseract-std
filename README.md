@@ -65,7 +65,12 @@ The steps are in `docs` (decisions D15).
      chaining children, `std::io::pipe`, and `kill` all work.
    - Not yet: symbolic links, a connection's local address, and stdin for
      a program nobody gave one.
-4. wasmtime with Cranelift, and `kirin-pkg`, on the OS.
+4. Under way: wasmtime with Cranelift, and `kirin-pkg`, on the OS.
+   - Done: `wasmc` (the `wasm` repo's compiler) built with this std, as the
+     boot module `wasmc`. On the OS it compiles exactly what the build
+     machine does, byte for byte (`std-io` checks it). wasmtime's platform
+     functions are shared with the WebAssembly host (`wasm-config`'s
+     `platform`).
 
 ## Working on it
 
