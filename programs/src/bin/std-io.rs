@@ -132,6 +132,23 @@ fn files(check: &mut impl FnMut(&str, bool)) {
     check("relative paths and ..", fs::write("a/../rel.txt", "relative").is_ok() && text("/data/t/rel.txt") == "relative");
     check("canonicalize", fs::canonicalize("a/b/../b").is_ok_and(|p| p.as_os_str() == "/data/t/a/b"));
     std::env::set_current_dir("/").unwrap();
+
+    // Symbolic links: to a file, to a directory, absolute, out of reach.
+    #[allow(deprecated)]
+    let link = |original: &str, at: &str| fs::soft_link(original, at);
+    let _ = fs::write("/data/t/target.txt", "linked");
+    check("a link to a file", link("target.txt", "/data/t/rel-link").is_ok() && text("/data/t/rel-link") == "linked");
+    check("…is a link, and what it names a file", fs::symlink_metadata("/data/t/rel-link").is_ok_and(|m| m.file_type().is_symlink()) && fs::metadata("/data/t/rel-link").is_ok_and(|m| m.is_file()));
+    check("…read_link", fs::read_link("/data/t/rel-link").is_ok_and(|t| t.as_os_str() == "target.txt"));
+    check("a link to a directory, absolute", link("/data/t/a", "/data/t/dirlink").is_ok() && fs::read_link("/data/t/dirlink").is_ok_and(|t| t.as_os_str() == "/data/t/a"));
+    check("…written through", fs::write("/data/t/dirlink/via.txt", "via").is_ok() && text("/data/t/a/via.txt") == "via");
+    check("…canonicalize follows it", fs::canonicalize("/data/t/dirlink/via.txt").is_ok_and(|p| p.as_os_str() == "/data/t/a/via.txt"));
+    check("read_dir says which is a link", fs::read_dir("/data/t").is_ok_and(|d| d.filter_map(Result::ok).any(|e| e.file_name() == "dirlink" && e.file_type().is_ok_and(|t| t.is_symlink()))));
+    check("removing a link leaves what it names", fs::remove_file("/data/t/rel-link").is_ok() && text("/data/t/target.txt") == "linked");
+    // Up and up: the service stops at this program's directory, so the
+    // link lands on /data itself, never above it.
+    check("a link can't climb out", link("../../../../../..", "/data/t/up").is_ok() && fs::read_dir("/data/t/up").is_ok_and(|d| d.filter_map(Result::ok).any(|e| e.file_name() == "t")));
+    check("a link loop is refused", link("loop", "/data/t/loop").is_ok() && fs::read("/data/t/loop").is_err());
     check("remove_dir_all", fs::remove_dir_all("/data/t").is_ok() && !fs::exists("/data/t").unwrap_or(true));
 }
 

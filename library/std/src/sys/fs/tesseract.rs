@@ -3,7 +3,9 @@
 //! is a call naming the path. Paths resolve through the namespace's mounts
 //! (`pal::tesseract::mounts`).
 //!
-//! Not here (yet): symbolic and hard links, permissions beyond read-only,
+//! Symbolic links are the service's: it follows them inside a mount (an
+//! absolute target starts at the mount, so std adds and drops the mount's
+//! name). Not here (yet): hard links, permissions beyond read-only,
 //! setting times. Locks always succeed: the services don't lock.
 
 use crate::ffi::OsString;
@@ -33,6 +35,9 @@ const TRUNCATE: u32 = 6;
 const MKDIR: u32 = 7;
 const REMOVE: u32 = 8;
 const RENAME: u32 = 9;
+const SYMLINK: u32 = 13;
+const READLINK: u32 = 14;
+const LSTAT: u32 = 15;
 
 fn fs_error(code: u32) -> io::Error {
     use io::ErrorKind::*;
@@ -74,7 +79,8 @@ fn result<T>(reply: Reply, f: impl FnOnce(&mut Reader<'_>) -> io::Result<T>) -> 
 fn entry(r: &mut Reader<'_>) -> io::Result<(String, FileAttr)> {
     r.record(|r| {
         let name = r.string()?;
-        let dir = r.u32()? == 1;
+        let node = r.u32()?;
+        let (dir, link) = (node == 1, node == 2);
         let size = r.u64()?;
         let (executable, created, modified) = r.record(|m| {
             let _kind = m.bytes()?;
@@ -82,8 +88,16 @@ fn entry(r: &mut Reader<'_>) -> io::Result<(String, FileAttr)> {
             let executable = m.bool()?;
             Ok((executable, m.u64()?, m.u64()?))
         })?;
-        Ok((name, FileAttr { size, dir, executable, created, modified }))
+        Ok((name, FileAttr { size, dir, link, executable, created, modified }))
     })
+}
+
+/// The entry at `rel` (`lstat`: a link itself, not what it names).
+fn lstat_in(m: &Service, rel: &str) -> io::Result<FileAttr> {
+    if rel.is_empty() {
+        return stat_in(m, rel);
+    }
+    result(m.call(LSTAT, |w| w.str(rel))?, entry).map(|(_, a)| a)
 }
 
 fn stat_in(m: &Service, rel: &str) -> io::Result<FileAttr> {
@@ -102,6 +116,7 @@ fn stat_in(m: &Service, rel: &str) -> io::Result<FileAttr> {
 pub struct FileAttr {
     size: u64,
     dir: bool,
+    link: bool,
     executable: bool,
     created: u64,
     modified: u64,
@@ -109,7 +124,7 @@ pub struct FileAttr {
 
 impl FileAttr {
     fn dir() -> FileAttr {
-        FileAttr { size: 0, dir: true, executable: false, created: 0, modified: 0 }
+        FileAttr { size: 0, dir: true, link: false, executable: false, created: 0, modified: 0 }
     }
 
     pub fn size(&self) -> u64 {
@@ -121,7 +136,7 @@ impl FileAttr {
     }
 
     pub fn file_type(&self) -> FileType {
-        FileType { dir: self.dir }
+        FileType { dir: self.dir, link: self.link }
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
@@ -164,6 +179,7 @@ impl FileTimes {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub struct FileType {
     dir: bool,
+    link: bool,
 }
 
 impl FileType {
@@ -172,11 +188,11 @@ impl FileType {
     }
 
     pub fn is_file(&self) -> bool {
-        !self.dir
+        !self.dir && !self.link
     }
 
     pub fn is_symlink(&self) -> bool {
-        false
+        self.link
     }
 }
 
@@ -515,7 +531,8 @@ fn inside(p: &Path) -> io::Result<(&'static Service, String)> {
 
 fn remove(p: &Path, want_dir: bool, recursive: bool) -> io::Result<()> {
     let (m, rel) = inside(p)?;
-    let attr = stat_in(m, &rel)?;
+    // The link itself, not what it names.
+    let attr = lstat_in(m, &rel)?;
     match (attr.dir, want_dir) {
         (true, false) => return Err(io::const_error!(io::ErrorKind::IsADirectory, "is a directory")),
         (false, true) => return Err(io::const_error!(io::ErrorKind::NotADirectory, "not a directory")),
@@ -571,12 +588,36 @@ pub fn exists(p: &Path) -> io::Result<bool> {
     }
 }
 
-pub fn readlink(_p: &Path) -> io::Result<PathBuf> {
-    Err(io::const_error!(io::ErrorKind::InvalidInput, "not a symbolic link (there are none)"))
+pub fn readlink(p: &Path) -> io::Result<PathBuf> {
+    let (m, rel) = inside(p)?;
+    let target = result(m.call(READLINK, |w| w.str(&rel))?, |r| r.string())
+        .map_err(|e| if e.kind() == io::ErrorKind::InvalidInput { io::const_error!(io::ErrorKind::InvalidInput, "not a symbolic link") } else { e })?;
+    // Absolute targets start at the mount.
+    Ok(PathBuf::from(match target.strip_prefix('/') {
+        Some(rest) if m.name() == "/" => format!("/{rest}"),
+        Some(rest) => format!("{}/{rest}", m.name()),
+        None => target,
+    }))
 }
 
-pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
-    unsupported()
+pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
+    let (m, rel) = inside(link)?;
+    let target = original.to_str().ok_or(io::const_error!(io::ErrorKind::InvalidInput, "path isn't UTF-8"))?;
+    // An absolute target names a path in the program's tree: as the
+    // service counts it, from the mount (it can't point into another).
+    let target = if target.starts_with('/') {
+        let abs = absolute_text(original)?;
+        match resolve(&abs)? {
+            Place::In(t, rest) if crate::ptr::eq(t, m) => format!("/{rest}"),
+            _ => return Err(io::const_error!(io::ErrorKind::CrossesDevices, "a link can't point into another directory this program was given")),
+        }
+    } else {
+        String::from(target)
+    };
+    unit(m.call(SYMLINK, |w| {
+        w.str(&rel);
+        w.str(&target);
+    })?)
 }
 
 pub fn link(_src: &Path, _dst: &Path) -> io::Result<()> {
@@ -591,13 +632,38 @@ pub fn stat(p: &Path) -> io::Result<FileAttr> {
 }
 
 pub fn lstat(p: &Path) -> io::Result<FileAttr> {
-    stat(p)
+    match resolve(&absolute_text(p)?)? {
+        Place::In(m, rel) => lstat_in(m, &rel),
+        Place::Above(_) => Ok(FileAttr::dir()),
+    }
 }
 
+/// The absolute path, `.` and `..` gone and every link followed, name by
+/// name (at most 40 links).
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    let abs = absolute_text(p)?;
-    stat(Path::new(&abs))?;
-    Ok(PathBuf::from(abs))
+    let mut path = absolute_text(p)?;
+    let mut links = 0;
+    'again: loop {
+        let parts: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+        let mut done = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let here = format!("{done}/{part}");
+            if lstat(Path::new(&here))?.link {
+                links += 1;
+                if links > 40 {
+                    return Err(io::const_error!(io::ErrorKind::FilesystemLoop, "too many links"));
+                }
+                let target = readlink(Path::new(&here))?;
+                let target = target.to_str().unwrap_or("");
+                let rest = parts[i + 1..].join("/");
+                let next = if target.starts_with('/') { format!("{target}/{rest}") } else { format!("{done}/{target}/{rest}") };
+                path = absolute_text(Path::new(&next))?;
+                continue 'again;
+            }
+            done = here;
+        }
+        return Ok(PathBuf::from(if done.is_empty() { String::from("/") } else { done }));
+    }
 }
 
 pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {

@@ -63,8 +63,10 @@ The steps are in `docs` (decisions D15).
    - Pipes: channels. A child's standard streams are startup handles, and
      the info block says which is which. So `Stdio::piped`, `output()`,
      chaining children, `std::io::pipe`, and `kill` all work.
-   - Not yet: symbolic links, a connection's local address, and stdin for
-     a program nobody gave one.
+   - Symbolic links: the filesystem has them, and `files` follows them
+     inside a connection's view, so a link never leads out of it.
+   - Not yet: hard links, a connection's local address, and stdin for a
+     program nobody gave one.
 4. Under way: wasmtime with Cranelift, and `kirin-pkg`, on the OS.
    - Done: `wasmc` (the `wasm` repo's compiler) built with this std, as the
      boot module `wasmc`. On the OS it compiles exactly what the build
