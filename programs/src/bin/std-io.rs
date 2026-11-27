@@ -55,6 +55,7 @@ fn main() {
     network(&mut check);
     processes(&mut check);
     compiling(&mut check);
+    packaging(&mut check);
     println!("{failed} checks failed");
     std::process::exit(failed);
 }
@@ -323,4 +324,117 @@ fn runtime(check: &mut impl FnMut(&str, bool)) {
     let threads: Vec<_> = (0..4).map(|_| std::thread::spawn(ask)).collect();
     check("…from several threads at once", threads.into_iter().all(|t| t.join().unwrap().is_some()));
     check("rt's startup handles come from std", rt::startup_handle_count() == 0 && rt::startup_handle(0).is_none());
+}
+
+/// Kirin packages built on the OS (`kirin`, with `kirin-pkg`): a local
+/// source compiled with `wasmc` (a WASI program) and one fetched over
+/// HTTPS from the test host, checked by its sha256; the result runs; a
+/// second build finds it built.
+fn packaging(check: &mut impl FnMut(&str, bool)) {
+    let _ = fs::remove_dir_all("/data/kirin");
+    let _ = fs::create_dir_all("/data/pkg");
+    let _ = fs::write("/data/pkg/greeting.wat", fs::read_to_string("/data/hello.wat").unwrap_or_default());
+    let _ = fs::write(
+        "/data/pkg/greeting.kirin",
+        r#"{
+    name: "greeting",
+    version: "1.0",
+    description: "a WASI program and a fetched file, built on the OS",
+    sources: [
+        { path: "./greeting.wat" },
+        { url: "https://10.0.2.2:47443/hello.txt", sha256: "794188ae40b121c809d662121f8e5bc2eafd66c6f87d7f47e2aaf243395a32e7" },
+    ],
+    build: [
+        "mkdir -p $out/bin && wasmc greeting.wat $out/bin/greeting.cwasm",
+        "cp hello.txt $out/",
+    ],
+}
+"#,
+    );
+    let _ = fs::write("/data/pkg/build.kirin", "import \"./greeting.kirin\"\npkg:build $greeting\n");
+    let kirin = || Command::new("kirin").arg("/data/pkg/build.kirin").env("KIRIN_STORE", "/data/kirin").stdin(Stdio::null()).output();
+    let started = Instant::now();
+    let first = kirin();
+    println!("kirin: first build in {} ms", started.elapsed().as_millis());
+    if let Ok(o) = &first {
+        if !o.status.success() {
+            eprintln!("kirin: {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    let out = first.as_ref().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('"').to_string()).unwrap_or_default();
+    check("kirin builds a package on the OS", first.as_ref().is_ok_and(|o| o.status.success()) && out.starts_with("/data/kirin/store/") && out.ends_with("-greeting-1.0"));
+    check("…with a fetched source, checked", text(&format!("{out}/hello.txt")) == "hello over TLS\n");
+    let ran = Command::new("wasm").arg(format!("{out}/bin/greeting.cwasm")).output();
+    check("…and what it built runs", ran.as_ref().is_ok_and(|o| o.status.code() == Some(5) && o.stdout == b"compiled on the OS, run on the OS\n"));
+    let again = kirin();
+    check("building it again finds it built", again.as_ref().is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stderr).contains("building")));
+
+    // An archive to unpack: one folder (whose contents become the
+    // sources), a file, a link, and a name too long for a plain header.
+    let long = format!("{}/deep.txt", "d".repeat(120));
+    let tar = tar_of(&[
+        ("tree/", None, None),
+        ("tree/inner/file.txt", Some(&b"from the archive"[..]), None),
+        ("tree/link", None, Some("inner/file.txt")),
+        (&format!("tree/{long}"), Some(&b"long"[..]), None),
+    ]);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar).unwrap();
+    let _ = fs::write("/data/pkg/tree.tar.gz", gz.finish().unwrap());
+    let _ = fs::write("/data/pkg/tree.kirin", "{ name: \"tree\", version: \"1\", sources: [{ path: \"./tree.tar.gz\" }], build: [\"cp -r . $out\"] }\n");
+    let _ = fs::write("/data/pkg/build-tree.kirin", "import \"./tree.kirin\"\npkg:build $tree\n");
+    let built = Command::new("kirin").arg("/data/pkg/build-tree.kirin").env("KIRIN_STORE", "/data/kirin").stdin(Stdio::null()).output();
+    if let Ok(o) = &built {
+        if !o.status.success() {
+            eprintln!("kirin: {}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+    }
+    let tree = built.as_ref().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('"').to_string()).unwrap_or_default();
+    check("a .tar.gz unpacks on the OS", text(&format!("{tree}/inner/file.txt")) == "from the archive");
+    check("…its links too", fs::read_link(format!("{tree}/link")).is_ok_and(|t| t.as_os_str() == "inner/file.txt") && text(&format!("{tree}/link")) == "from the archive");
+    check("…and long names (GNU)", text(&format!("{tree}/{long}")) == "long");
+}
+
+/// A tar archive (ustar; GNU long names): `(path, contents, link target)`,
+/// a directory when the path ends with `/`.
+fn tar_of(entries: &[(&str, Option<&[u8]>, Option<&str>)]) -> Vec<u8> {
+    fn header(name: &str, size: usize, kind: u8, link: &str) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[..name.len().min(100)].copy_from_slice(&name.as_bytes()[..name.len().min(100)]);
+        h[100..107].copy_from_slice(b"0000644");
+        h[108..115].copy_from_slice(b"0000000");
+        h[116..123].copy_from_slice(b"0000000");
+        h[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        h[136..147].copy_from_slice(b"00000000000");
+        h[156] = kind;
+        h[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        h[148..156].copy_from_slice(b"        ");
+        let sum: u32 = h.iter().map(|&b| b as u32).sum();
+        h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+        h
+    }
+    let mut out = Vec::new();
+    let data = |out: &mut Vec<u8>, bytes: &[u8]| {
+        out.extend_from_slice(bytes);
+        out.resize(out.len().next_multiple_of(512), 0);
+    };
+    for (path, contents, link) in entries {
+        if path.len() > 100 {
+            out.extend_from_slice(&header("././@LongLink", path.len() + 1, b'L', ""));
+            data(&mut out, format!("{path}\0").as_bytes());
+        }
+        let (kind, size) = match (contents, link) {
+            (_, Some(_)) => (b'2', 0),
+            (Some(c), None) => (b'0', c.len()),
+            (None, None) => (b'5', 0),
+        };
+        out.extend_from_slice(&header(path, size, kind, link.unwrap_or("")));
+        if let Some(c) = contents {
+            data(&mut out, c);
+        }
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    out
 }

@@ -11,6 +11,8 @@ license = "MIT OR Apache-2.0"
 # The OS's runtime, inside std (its `std` feature): typed clients for the
 # OS's services.
 rt = { path = "../../userspace/rt", features = ["std"] }
+# To make a .tar.gz for kirin-pkg to unpack (std-io).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [profile.dev]
 panic = "abort"

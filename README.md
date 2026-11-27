@@ -79,7 +79,16 @@ The steps are in `docs` (decisions D15).
      compiled for `x86_64-tesseract`, the one name wasmtime will run.
    - Done: `rt` works inside std programs (its `std` feature), so they get
      the OS's typed service clients.
-   - Next: `kirin-pkg` on the OS.
+   - Done: `kirin` (the CLI, with `kirin-pkg`) runs on the OS. It builds a
+     package there:
+     - sources fetched through `fetch` and checked by sha256;
+     - `.tar`/`.tar.gz` unpacked in Rust, links and long names included;
+     - steps run by a small runner, since there's no shell yet: `&&`,
+       quotes, `$vars`, `cd`, `mkdir`, `cp`, `echo`, and programs by name.
+
+     What it builds runs, and a second build finds it built.
+   - Next: builds into the OS's `/store`, through a builder that alone may
+     write it.
 
 ## Working on it
 
