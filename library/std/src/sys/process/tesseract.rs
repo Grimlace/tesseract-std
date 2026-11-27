@@ -3,11 +3,9 @@
 //! or a path whose last part is the name. The child gets its arguments,
 //! environment and working directory in its info block
 //! (`pal::tesseract::info`), and a share of this program's namespace
-//! (`share`), so it sees what this one sees. Its output goes where this
-//! one's does (the log).
-//!
-//! Not here (yet): pipes (`Stdio::piped`, and so `output`), and killing a
-//! child.
+//! (`share`), so it sees what this one sees. Its standard streams are
+//! this one's (a pipe of ours is shared with it), nothing, or pipes
+//! (channels), passed as its startup handles; the info block says which.
 
 use super::env::{CommandEnv, CommandEnvs, CommandResolvedEnvs};
 pub use crate::ffi::OsString as EnvKey;
@@ -43,6 +41,8 @@ pub enum Stdio {
     MakePipe,
     ParentStdout,
     ParentStderr,
+    /// A pipe end of ours, given to the child.
+    Pipe(ChildPipe),
     #[allow(dead_code)] // This variant exists only for the Debug impl
     InheritFile(File),
 }
@@ -113,11 +113,54 @@ impl Command {
     pub fn spawn(
         &mut self,
         default: Stdio,
-        _needs_stdin: bool,
+        needs_stdin: bool,
     ) -> io::Result<(Process, StdioPipes)> {
-        let piped = |s: &Option<Stdio>| matches!(s.as_ref().unwrap_or(&default), Stdio::MakePipe);
-        if piped(&self.stdin) || piped(&self.stdout) || piped(&self.stderr) {
-            return Err(io::const_error!(io::ErrorKind::Unsupported, "pipes to child processes aren't supported yet"));
+        use crate::sys::info::{STDIO_HANDLE, STDIO_LOG, STDIO_NULL};
+        use crate::sys::stdio::{Route, routes};
+        // The child's streams: codes for its info block, the handles it
+        // gets (startup handles), the pipe ends we keep.
+        let mut codes = [STDIO_LOG; 3];
+        let mut handles: Vec<Handle> = Vec::new();
+        let mut ours: [Option<ChildPipe>; 3] = [None, None, None];
+        let streams = [self.stdin.take(), self.stdout.take(), self.stderr.take()];
+        for (i, s) in streams.into_iter().enumerate() {
+            let s = s.unwrap_or(match &default {
+                // `output()`: no stdin unless asked for.
+                Stdio::MakePipe if i == 0 && !needs_stdin => Stdio::Null,
+                Stdio::MakePipe => Stdio::MakePipe,
+                Stdio::Null => Stdio::Null,
+                _ => Stdio::Inherit,
+            });
+            let ours_of = |j: usize, handles: &mut Vec<Handle>| -> io::Result<u32> {
+                Ok(match &routes()[j] {
+                    Route::Log => STDIO_LOG,
+                    Route::Null => STDIO_NULL,
+                    Route::Pipe(p) => {
+                        let rights = tesseract_abi::rights::READ | tesseract_abi::rights::WRITE | tesseract_abi::rights::WAIT | tesseract_abi::rights::TRANSFER;
+                        // SAFETY: a duplicate of our own handle.
+                        let dup = status(unsafe { call(Syscall::HandleDup, [p.handle().raw() as u64, rights as u64, 0, 0, 0, 0]) }).map_err(crate::sys::ipc::io_error)?;
+                        handles.push(Handle::from_raw(dup as u32));
+                        STDIO_HANDLE + handles.len() as u32 - 1
+                    }
+                })
+            };
+            codes[i] = match s {
+                Stdio::Inherit => ours_of(i, &mut handles)?,
+                Stdio::ParentStdout => ours_of(1, &mut handles)?,
+                Stdio::ParentStderr => ours_of(2, &mut handles)?,
+                Stdio::Null => STDIO_NULL,
+                Stdio::MakePipe => {
+                    let (mine, theirs) = crate::sys::ipc::Channel::create()?;
+                    ours[i] = Some(ChildPipe::from_channel(mine));
+                    handles.push(theirs.0);
+                    STDIO_HANDLE + handles.len() as u32 - 1
+                }
+                Stdio::Pipe(p) => {
+                    handles.push(Handle::from_raw(p.into_raw()));
+                    STDIO_HANDLE + handles.len() as u32 - 1
+                }
+                Stdio::InheritFile(_) => return Err(io::const_error!(io::ErrorKind::Unsupported, "a file as a child's standard stream isn't supported yet")),
+            };
         }
         let text = |s: &OsStr| s.to_str().map(String::from).ok_or(io::const_error!(io::ErrorKind::InvalidInput, "not UTF-8"));
         let program = text(&self.program)?;
@@ -131,18 +174,25 @@ impl Command {
             args: self.args.iter().map(|a| text(a)).collect::<io::Result<_>>()?,
             env: self.env.capture().iter().map(|(k, v)| Ok((text(k)?, text(v)?))).collect::<io::Result<_>>()?,
             cwd,
+            stdio: codes,
         }
         .encode();
+        let raw: Vec<u32> = handles.iter().map(|h| h.raw()).collect();
         let block = [info.as_ptr() as u64, info.len() as u64];
         // What this program sees, if its namespace can share itself.
         let namespace = crate::sys::services::share().ok().map(|c| c.0.into_raw()).unwrap_or(0);
         // SAFETY: the kernel reads the name and the info block; the
         // namespace handle moves to the child.
         let r = status(unsafe {
-            call(Syscall::ProcessCreate, [name.as_ptr() as u64, name.len() as u64, 0, 0, namespace as u64, &raw const block as u64])
+            call(Syscall::ProcessCreate, [name.as_ptr() as u64, name.len() as u64, raw.as_ptr() as u64, raw.len() as u64, namespace as u64, &raw const block as u64])
         });
         match r {
-            Ok(h) => Ok((Process { handle: Handle::from_raw(h as u32), status: None }, StdioPipes { stdin: None, stdout: None, stderr: None })),
+            Ok(h) => {
+                // They moved to the child.
+                handles.into_iter().for_each(|h| drop(h.into_raw()));
+                let [stdin, stdout, stderr] = ours;
+                Ok((Process { handle: Handle::from_raw(h as u32), status: None }, StdioPipes { stdin, stdout, stderr }))
+            }
             Err(s) => {
                 if namespace != 0 {
                     drop(Handle::from_raw(namespace));
@@ -156,13 +206,9 @@ impl Command {
     }
 }
 
-pub fn output(_cmd: &mut Command) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    Err(io::const_error!(io::ErrorKind::Unsupported, "capturing a child's output needs pipes, which aren't supported yet"))
-}
-
 impl From<ChildPipe> for Stdio {
     fn from(pipe: ChildPipe) -> Stdio {
-        pipe.diverge()
+        Stdio::Pipe(pipe)
     }
 }
 
@@ -267,7 +313,7 @@ impl ExitStatus {
 
 impl fmt::Display for ExitStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.killed { write!(f, "killed by a fault") } else { write!(f, "exit status: {}", self.code) }
+        if self.killed { write!(f, "killed") } else { write!(f, "exit status: {}", self.code) }
     }
 }
 
@@ -316,7 +362,8 @@ impl Process {
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
-        Err(io::const_error!(io::ErrorKind::Unsupported, "killing a process isn't supported yet"))
+        // SAFETY: a plain handle.
+        status(unsafe { call(Syscall::ProcessKill, [self.handle.raw() as u64, 0, 0, 0, 0, 0]) }).map(drop).map_err(crate::sys::ipc::io_error)
     }
 
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -336,7 +383,8 @@ impl Process {
         // SAFETY: the kernel writes one `ExitInfo`.
         match status(unsafe { call(Syscall::ProcessStatus, [self.handle.raw() as u64, &raw mut info as u64, 0, 0, 0, 0]) }) {
             Ok(_) => {
-                let s = ExitStatus { code: info.code, killed: info.how == ExitInfo::KILLED };
+                // A fault, or `kill`.
+                let s = ExitStatus { code: info.code, killed: info.how != ExitInfo::EXITED };
                 self.status = Some(s);
                 Ok(Some(s))
             }
@@ -377,13 +425,8 @@ impl<'a> fmt::Debug for CommandArgs<'a> {
 
 pub type ChildPipe = crate::sys::pipe::Pipe;
 
-pub fn read_output(
-    out: ChildPipe,
-    _stdout: &mut Vec<u8>,
-    _err: ChildPipe,
-    _stderr: &mut Vec<u8>,
-) -> io::Result<()> {
-    match out.diverge() {}
+pub fn read_output(out: ChildPipe, stdout: &mut Vec<u8>, err: ChildPipe, stderr: &mut Vec<u8>) -> io::Result<()> {
+    crate::sys::pipe::read2(out, stdout, err, stderr)
 }
 
 /// Processes have no global ids; 0 for every one.

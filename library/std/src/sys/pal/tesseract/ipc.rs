@@ -72,6 +72,19 @@ impl Handle {
     }
 }
 
+/// Wait until any of `handles` asserts one of `mask` (forever).
+pub fn wait_any(handles: &[&Handle], mask: u32) -> Result<(), Status> {
+    // SAFETY: makes a port, ours until dropped below.
+    let port = Handle(status(unsafe { call(Syscall::PortCreate, [0; 6]) })? as u32);
+    for (i, h) in handles.iter().enumerate() {
+        // SAFETY: plain values.
+        status(unsafe { call(Syscall::PortBind, [port.0 as u64, h.0 as u64, mask as u64, i as u64, 0, 0]) })?;
+    }
+    let mut packet = PortPacket { key: 0, signals: 0, _reserved: 0 };
+    // SAFETY: the kernel writes one packet.
+    status(unsafe { call(Syscall::PortWait, [port.0 as u64, &raw mut packet as u64, u64::MAX, 0, 0, 0]) }).map(drop)
+}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: our handle.

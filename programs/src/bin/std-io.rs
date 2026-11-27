@@ -12,13 +12,33 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("child") {
-        std::process::exit(child(&args));
+    match args.get(1).map(String::as_str) {
+        Some("child") => std::process::exit(child(&args)),
+        // Pipes: echo stdin upper-cased to stdout, a line to stderr.
+        Some("upper") => {
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input).unwrap();
+            print!("{}", input.to_uppercase());
+            eprintln!("read {} bytes", input.len());
+            std::process::exit(0);
+        }
+        // Lots of output on both streams at once.
+        Some("chatty") => {
+            for i in 0..2000 {
+                println!("out {i}");
+                eprintln!("err {i}");
+            }
+            std::process::exit(0);
+        }
+        Some("forever") => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        _ => {}
     }
     let mut failed = 0;
     let mut check = |name: &str, ok: bool| {
@@ -205,5 +225,27 @@ fn processes(check: &mut impl FnMut(&str, bool)) {
     }
     check("spawn and try_wait", waited && child.wait().is_ok_and(|s| s.code() == Some(3)));
     check("no program by that name", Command::new("no-such-program").status().is_err_and(|e| e.kind() == ErrorKind::NotFound));
-    check("output() needs pipes: refused, not wrong", Command::new("std-io").output().is_err_and(|e| e.kind() == ErrorKind::Unsupported));
+
+    // Pipes: write to a child's stdin, read its stdout and stderr.
+    let mut upper = Command::new("std-io").arg("upper").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    upper.stdin.take().unwrap().write_all(b"hello pipes\n").unwrap();
+    let out = upper.wait_with_output();
+    check("pipes: stdin in, stdout and stderr out", out.as_ref().is_ok_and(|o| o.stdout == b"HELLO PIPES\n" && o.stderr == b"read 12 bytes\n" && o.status.success()));
+    let chatty = Command::new("std-io").arg("chatty").output();
+    check("output(): both streams, all of them", chatty.as_ref().is_ok_and(|o| o.stdout.split(|&b| b == b'\n').count() == 2001 && o.stderr.split(|&b| b == b'\n').count() == 2001));
+    // One child's output into another's input.
+    let mut first = Command::new("std-io").arg("upper").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let second = Command::new("std-io").arg("upper").stdin(first.stdout.take().unwrap()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    first.stdin.take().unwrap().write_all(b"chained").unwrap();
+    let chained = second.wait_with_output();
+    check("a child's stdout as another's stdin", chained.as_ref().is_ok_and(|o| o.stdout == b"CHAINED") && first.wait().is_ok_and(|s| s.success()));
+    let inherited = Command::new("std-io").args(["child", "/data/inherit.txt"]).stdout(Stdio::inherit()).status();
+    check("inherited streams", inherited.is_ok_and(|s| s.code() == Some(3)));
+
+    // Killing a child that would run forever.
+    let mut forever = Command::new("std-io").arg("forever").spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    check("kill", forever.kill().is_ok());
+    let killed = forever.wait();
+    check("…and it ended, killed (no exit code)", killed.is_ok_and(|s| !s.success() && s.code().is_none()));
 }

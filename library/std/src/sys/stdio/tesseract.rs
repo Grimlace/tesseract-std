@@ -1,12 +1,44 @@
-//! Standard output and error go to the kernel log, one entry a line (the
-//! log adds the program's name). std buffers stdout by line; stderr is
-//! buffered by line here, so `eprintln!`'s pieces make one entry. Standard
-//! input is empty for now.
+//! Where the standard streams go is in the program's info block
+//! (`pal::tesseract::info`): a pipe (a channel among its startup handles,
+//! as `Command` passes them), nothing, or by default the kernel log for
+//! stdout and stderr (one entry a line; the log adds the program's name)
+//! and nothing for stdin. std buffers stdout by line; stderr to the log is
+//! buffered by line here, so `eprintln!`'s pieces make one entry.
 
 use crate::io::{self, BorrowedCursor};
+use crate::sync::OnceLock;
+use crate::sys::info::{STDIO_HANDLE, STDIO_NULL};
 use crate::sys::pal::syscall::call;
+use crate::sys::pipe::Pipe;
 use tesseract_abi::Syscall;
 use tesseract_abi::limits::MAX_LOG_WRITE;
+
+pub(crate) enum Route {
+    Log,
+    Null,
+    Pipe(Pipe),
+}
+
+static ROUTES: OnceLock<[Route; 3]> = OnceLock::new();
+
+/// Take the streams' startup handles, before the program can (`_start`).
+pub(crate) fn init() {
+    routes();
+}
+
+/// stdin, stdout, stderr.
+pub(crate) fn routes() -> &'static [Route; 3] {
+    ROUTES.get_or_init(|| {
+        crate::sys::info::get().stdio.map(|code| match code {
+            STDIO_NULL => Route::Null,
+            c if c >= STDIO_HANDLE => match crate::os::tesseract::take_startup_handle((c - STDIO_HANDLE) as usize) {
+                Some(h) => Route::Pipe(Pipe::from_channel(crate::sys::ipc::Channel(crate::sys::ipc::Handle::from_raw(h)))),
+                None => Route::Null,
+            },
+            _ => Route::Log,
+        })
+    })
+}
 
 pub struct Stdin;
 pub struct Stdout;
@@ -19,12 +51,15 @@ impl Stdin {
 }
 
 impl io::Read for Stdin {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Ok(0)
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &routes()[0] {
+            Route::Pipe(p) => p.read(buf),
+            _ => Ok(0),
+        }
     }
 
-    fn read_buf(&mut self, _cursor: BorrowedCursor<'_>) -> io::Result<()> {
-        Ok(())
+    fn read_buf(&mut self, cursor: BorrowedCursor<'_>) -> io::Result<()> {
+        crate::io::default_read_buf(|buf| self.read(buf), cursor)
     }
 }
 
@@ -77,7 +112,11 @@ impl Stdout {
 
 impl io::Write for Stdout {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write(buf)
+        match &routes()[1] {
+            Route::Log => write(buf),
+            Route::Null => Ok(buf.len()),
+            Route::Pipe(p) => p.write(buf),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -133,6 +172,11 @@ impl io::Write for Stderr {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        match &routes()[2] {
+            Route::Log => {}
+            Route::Null => return Ok(buf.len()),
+            Route::Pipe(p) => return p.write(buf),
         }
         with_pending(|p| {
             // Up to a newline, or what fits.

@@ -205,6 +205,20 @@
          // This is required by the compiler to exist (e.g., it's a lang item),
          // but it's never actually called by the compiler because
          // __CxxFrameHandler3 (msvc) / __gxx_wasm_personality_v0 (wasm) is the
+--- a/std/src/sys/pipe/mod.rs
++++ b/std/src/sys/pipe/mod.rs
+@@ -13,6 +13,11 @@
+         mod motor;
+         pub use motor::{Pipe, pipe};
+     }
++    target_os = "tesseract" => {
++        mod tesseract;
++        pub use tesseract::{Pipe, pipe};
++        pub(crate) use tesseract::read2;
++    }
+     _ => {
+         mod unsupported;
+         pub use unsupported::{Pipe, pipe};
 --- a/std/src/sys/process/mod.rs
 +++ b/std/src/sys/process/mod.rs
 @@ -15,6 +15,10 @@
@@ -218,6 +232,25 @@
      _ => {
          mod unsupported;
          use unsupported as imp;
+@@ -47,7 +51,8 @@
+         ))
+     ),
+     target_os = "windows",
+-    target_os = "motor"
++    target_os = "motor",
++    target_os = "tesseract"
+ ))]
+ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+     let (mut process, mut pipes) = cmd.spawn(Stdio::MakePipe, false)?;
+@@ -85,6 +90,7 @@
+         ))
+     ),
+     target_os = "windows",
+-    target_os = "motor"
++    target_os = "motor",
++    target_os = "tesseract"
+ )))]
+ pub use imp::output;
 --- a/std/src/sys/random/mod.rs
 +++ b/std/src/sys/random/mod.rs
 @@ -62,6 +62,10 @@

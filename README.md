@@ -60,8 +60,11 @@ The steps are in `docs` (decisions D15).
    - Arguments, the environment and the working directory, from an info
      block `process_create` carries.
    - `Command`: a program by name, sharing the parent's namespace.
-   - Not yet: pipes (so not `output()`), killing a child, stdin, symbolic
-     links, and a connection's local address.
+   - Pipes: channels. A child's standard streams are startup handles, and
+     the info block says which is which. So `Stdio::piped`, `output()`,
+     chaining children, `std::io::pipe`, and `kill` all work.
+   - Not yet: symbolic links, a connection's local address, and stdin for
+     a program nobody gave one.
 4. wasmtime with Cranelift, and `kirin-pkg`, on the OS.
 
 ## Working on it

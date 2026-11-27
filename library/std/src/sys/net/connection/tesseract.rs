@@ -141,6 +141,8 @@ pub struct TcpStream {
     options: Mutex<Options>,
     nonblocking: AtomicBool,
     read_closed: AtomicBool,
+    /// A write found the other side gone (it said all it had and closed).
+    peer_gone: AtomicBool,
 }
 
 impl TcpStream {
@@ -162,6 +164,7 @@ impl TcpStream {
             options: Mutex::new(Options { read_timeout: None, write_timeout: None }),
             nonblocking: AtomicBool::new(false),
             read_closed: AtomicBool::new(false),
+            peer_gone: AtomicBool::new(false),
         }
     }
 
@@ -252,8 +255,14 @@ impl TcpStream {
             return Err(io::const_error!(io::ErrorKind::BrokenPipe, "the connection was shut down"));
         }
         let timeout = self.options.lock().unwrap().write_timeout;
-        send_message(&self.ch, data, self.nonblocking.load(Ordering::Relaxed), timeout)?;
-        Ok(data.len())
+        match send_message(&self.ch, data, self.nonblocking.load(Ordering::Relaxed), timeout) {
+            // The other side closed (net closes the channel after its last
+            // bytes). As in TCP, writing after that works once, the bytes
+            // lost, and fails after; what it sent can still be read.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe && !self.peer_gone.swap(true, Ordering::Relaxed) => Ok(data.len()),
+            Err(e) => Err(e),
+            Ok(()) => Ok(data.len()),
+        }
     }
 
     pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {

@@ -45,6 +45,8 @@ pub extern "C" fn _start(startup_handles: u64, namespace: u64) -> ! {
         },
         None => exit(134),
     }
+    // The standard streams' handles are std's, not the program's to take.
+    crate::sys::stdio::init();
     unsafe extern "C" {
         fn main(argc: isize, argv: *const *const u8) -> i32;
     }

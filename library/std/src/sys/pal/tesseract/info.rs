@@ -2,7 +2,9 @@
 //! environment and working directory, in the info block its creator
 //! passed to `process_create` (read with `process_info`). std defines the
 //! format, in the OS's wire encoding: `list<string>` arguments,
-//! `list<tuple<string, string>>` variables, the directory as a `string`.
+//! `list<tuple<string, string>>` variables, the directory as a `string`,
+//! then three `u32`s for stdin, stdout and stderr (`STDIO_*`; left out by
+//! older writers: the log).
 //! A program started without one (by init, the kernel) has no arguments,
 //! no variables, and `/` as its directory.
 
@@ -11,10 +13,19 @@ use super::syscall::call;
 use crate::sync::OnceLock;
 use tesseract_abi::Syscall;
 
+/// A standard stream goes to the log (stdout, stderr) or is empty (stdin).
+pub const STDIO_LOG: u32 = 0;
+/// Nothing: writes vanish, reads end at once.
+pub const STDIO_NULL: u32 = 1;
+/// `STDIO_HANDLE + i`: startup handle `i`, a channel (a pipe).
+pub const STDIO_HANDLE: u32 = 2;
+
 pub struct Info {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: String,
+    /// stdin, stdout, stderr: `STDIO_*`.
+    pub stdio: [u32; 3],
 }
 
 impl Info {
@@ -30,6 +41,9 @@ impl Info {
             w.str(v);
         }
         w.str(&self.cwd);
+        for s in self.stdio {
+            w.u32(s);
+        }
         w.buf
     }
 
@@ -38,7 +52,11 @@ impl Info {
         let args = r.list(|r| r.string()).ok()?;
         let env = r.list(|r| Ok((r.string()?, r.string()?))).ok()?;
         let cwd = r.string().ok()?;
-        Some(Info { args, env, cwd })
+        let mut stdio = [STDIO_LOG; 3];
+        for s in &mut stdio {
+            *s = r.u32().unwrap_or(STDIO_LOG);
+        }
+        Some(Info { args, env, cwd, stdio })
     }
 }
 
@@ -46,7 +64,7 @@ impl Info {
 pub fn get() -> &'static Info {
     static INFO: OnceLock<Info> = OnceLock::new();
     INFO.get_or_init(|| {
-        let empty = || Info { args: Vec::new(), env: Vec::new(), cwd: String::from("/") };
+        let empty = || Info { args: Vec::new(), env: Vec::new(), cwd: String::from("/"), stdio: [STDIO_LOG; 3] };
         // SAFETY: asks for the length only.
         let len = unsafe { call(Syscall::ProcessInfo, [0, 0, 0, 0, 0, 0]) };
         if len <= 0 {
