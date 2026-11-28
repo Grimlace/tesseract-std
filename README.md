@@ -99,8 +99,8 @@ The steps are in `docs` (decisions D15).
    - Done: bash (brush, decisions D16) for shell steps.
    - Done: clang as WebAssembly (`wasm/packages/clang.kirin`) compiles and
      links C on the OS, and what it makes runs (`std-io` checks it when
-     clang is installed). Its native code comes from the image's cache,
-     `/system/cache/wasm`.
+     clang is installed). Its package ships its native code
+     (`bin/llvm.cwasm`, `wasm/packages/system.kirin`).
    - Done: `kirin:build`'s `c-project` is Kirin steps (`glob`, `parallel`,
      `run`), the same on both sides.
 
