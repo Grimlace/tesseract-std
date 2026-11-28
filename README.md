@@ -96,6 +96,13 @@ The steps are in `docs` (decisions D15).
      role.
    - Done: the builder service holds that role alone. `kirin` hands it a
      package's folder when it can't change `/store` itself.
+   - Done: bash (brush, decisions D16) for shell steps.
+   - Done: clang as WebAssembly (`wasm/packages/clang.kirin`) compiles and
+     links C on the OS, and what it makes runs (`std-io` checks it when
+     clang is installed). Its native code comes from the image's cache,
+     `/system/cache/wasm`.
+   - Done: `kirin:build`'s `c-project` is Kirin steps (`glob`, `parallel`,
+     `run`), the same on both sides.
 
 ## Working on it
 

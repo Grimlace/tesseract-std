@@ -23,7 +23,7 @@ use crate::sys::unsupported;
 use crate::time::Duration;
 
 /// Bytes per read or write call (messages hold 64 KiB).
-const CHUNK: usize = 48 * 1024;
+const CHUNK: usize = 60 * 1024;
 
 // Methods of `os:files/files.directory`.
 const LIST: u32 = 1;
@@ -380,10 +380,15 @@ impl File {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_into(buf.len(), |data| buf[..data.len()].copy_from_slice(data))
+    }
+
+    /// Read up to `room` bytes at the position, handing them to `put`.
+    fn read_into(&self, room: usize, put: impl FnOnce(&[u8])) -> io::Result<usize> {
         if self.dir {
             return Err(io::const_error!(io::ErrorKind::IsADirectory, "is a directory"));
         }
-        let want = buf.len().min(CHUNK);
+        let want = room.min(CHUNK);
         if want == 0 {
             return Ok(0);
         }
@@ -396,7 +401,7 @@ impl File {
         let n = result(reply, |r| {
             let data = r.bytes()?;
             let n = data.len().min(want);
-            buf[..n].copy_from_slice(&data[..n]);
+            put(&data[..n]);
             Ok(n)
         })?;
         self.pos.store(pos + n as u64, Ordering::Relaxed);
@@ -411,8 +416,10 @@ impl File {
         false
     }
 
-    pub fn read_buf(&self, cursor: BorrowedCursor<'_>) -> io::Result<()> {
-        crate::io::default_read_buf(|buf| self.read(buf), cursor)
+    /// Into the cursor as it is: initializing it first, as the default
+    /// does, would zero all of a big `fs::read`'s buffer on every call.
+    pub fn read_buf(&self, mut cursor: BorrowedCursor<'_>) -> io::Result<()> {
+        self.read_into(cursor.capacity(), |data| cursor.append(data)).map(drop)
     }
 
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {

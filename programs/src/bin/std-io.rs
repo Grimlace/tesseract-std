@@ -55,6 +55,7 @@ fn main() {
     network(&mut check);
     processes(&mut check);
     compiling(&mut check);
+    c_compiling(&mut check);
     shell(&mut check);
     packaging(&mut check);
     println!("{failed} checks failed");
@@ -315,6 +316,47 @@ fn compiling(check: &mut impl FnMut(&str, bool)) {
     // What wasmc compiled on the OS runs too.
     let ran = Command::new("wasm").arg("/data/add.cwasm").output();
     check("…as does code wasmc compiled on the OS (no _start: refused, not crashed)", ran.as_ref().is_ok_and(|o| o.status.code().is_some()));
+}
+
+/// C compiled and linked on the OS by clang (and wasm-ld), which are
+/// WebAssembly (`wasm/packages/clang.kirin`, one program: the tool is its
+/// first argument), then run. Their native code comes from the cache the
+/// image build fills (`/system/cache/wasm`): compiling clang takes more
+/// memory than the OS has. Skipped when clang isn't installed (it's built
+/// on the development machine, and that takes hours).
+fn c_compiling(check: &mut impl FnMut(&str, bool)) {
+    let clang = "/system/profile/clang";
+    let llvm = format!("{clang}/bin/llvm.wasm");
+    let Some(version) = fs::read_dir(format!("{clang}/lib/clang")).ok().and_then(|mut d| d.next()).and_then(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()) else {
+        println!("clang isn't installed: compiling C skipped");
+        return;
+    };
+    let resources = format!("{clang}/lib/clang/{version}");
+    let sysroot = format!("{clang}/share/wasi-sysroot");
+    let _ = fs::write("/data/hello.c", "#include <stdio.h>\n#include <string.h>\nint main(int argc, char **argv) {\n    printf(\"hello from C on the OS: %d %zu\\n\", 6 * 7, strlen(argv[0]));\n    return 3;\n}\n");
+    let run = |what: &str, args: &[&str]| {
+        let started = Instant::now();
+        // Its temporary files (the objects it links) go in /data.
+        let out = Command::new("wasm").arg(&llvm).args(args).env("TMPDIR", "/data").output();
+        println!("{what}: {:?} in {} ms", out.as_ref().map(|o| o.status.code()), started.elapsed().as_millis());
+        if let Ok(o) = &out
+            && !o.status.success()
+        {
+            eprintln!("{what}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        out.is_ok_and(|o| o.status.success())
+    };
+    let clang_args = ["clang".to_string(), "--target=wasm32-wasip1".into(), format!("--sysroot={sysroot}"), format!("-resource-dir={resources}"), "-O2".into()];
+    let clang = |more: &[&'static str]| clang_args.iter().map(String::as_str).chain(more.iter().copied()).collect::<Vec<&str>>();
+    // Compiled and linked in one go: the driver runs cc1 and wasm-ld in
+    // its own process (`wasm/packages/clang/link.patch`).
+    let built = run("clang", &clang(&["/data/hello.c", "-o", "/data/hello.wasm"]));
+    check("clang compiles C on the OS, and links it with wasi-libc", built);
+    let ran = Command::new("wasm").arg("/data/hello.wasm").output();
+    check("…and what it made runs", ran.as_ref().is_ok_and(|o| o.status.code() == Some(3) && o.stdout == b"hello from C on the OS: 42 5\n"));
+    if let Ok(o) = &ran {
+        println!("hello.wasm: {} {:?}", o.status, String::from_utf8_lossy(&o.stdout));
+    }
 }
 
 /// The OS's own runtime (`rt`) inside std: its generated clients reach the
