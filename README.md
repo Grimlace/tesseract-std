@@ -76,6 +76,9 @@ build` puts them in the boot image, and the kernel test `std_works` runs
 them.
 
 
+Why it's done this way, and how far each step got:
+[docs/decisions.md](docs/decisions.md) (D15).
+
 ## Working on it
 
 Edit the sources in the toolchain copy
@@ -88,3 +91,5 @@ regenerating the patch against the new sources.
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option: Rust's own license, which the changed parts of std come under.
 The system itself (kernel, services, Kirin) is MPL-2.0.
+
+The docs in `docs/` are [CC BY 4.0](docs/LICENSE).
